@@ -1,0 +1,2967 @@
+/// Sandboxed WebAssembly 1.0 (MVP subset) interpreter, pure Blood (no host services).
+///
+/// The module decodes a `.wasm` binary with [[load]], builds a sandboxed [[Instance]] with
+/// [[instantiate]] (only `env.log` / `env.notify` host imports are allowed), and runs exported
+/// functions with [[Instance.call]]. Execution is bounded by fuel and call depth, every memory
+/// access is bounds-checked, and every WebAssembly-level fault surfaces as a [[Trap]] failure
+/// instead of a Blood runtime trap.
+///
+/// Value ABI: raw values travel as `u64` bits. `i32` occupies the low 32 bits (zero-extended),
+/// `i64` / `f64` use all 64 bits, `f32` occupies the low 32 bits of the `u64` (its IEEE-754
+/// bit pattern). `call` always returns `Some(bits)` on success (void functions return `Some(0)`);
+/// a missing function export fails with `Trap.Undefined`, a wrong argument count or a
+/// non-function export fails with `Trap.TypeMismatch`.
+///
+/// Plugin ABI used by the app: a plugin is a WASM module with no required imports that exports
+/// `transform(ptr: i32, len: i32) -> i64`. The host writes input bytes at [[INPUT_OFFSET]]
+/// (65536, so plugin memory must have at least 2 pages) after growing/choosing its memory, calls
+/// `transform`, and decodes the result as `(out_ptr << 32) | out_len`; it then reads `out_len`
+/// bytes at `out_ptr` with `memory_read`. Plugins may also export any other functions and the
+/// host may call them directly via [[Instance.call]].
+namespace wasm
+
+/// Bytes in one WebAssembly memory page.
+pub const PAGE_SIZE: u64 = 65536
+/// Sandbox cap on linear memory size (256 pages = 16 MiB).
+pub const MAX_PAGES: u64 = 256
+/// Instruction budget granted to each [[Instance.call]] (and to `start` at instantiation).
+pub const FUEL_PER_CALL: u64 = 2_000_000
+/// Maximum nested WebAssembly function activations.
+pub const MAX_CALL_DEPTH: u64 = 256
+/// Conventional offset where the host writes plugin input text.
+pub const INPUT_OFFSET: u64 = 65536
+/// Maximum accepted `.wasm` module size in bytes (4 MiB).
+pub const MAX_MODULE_BYTES: u64 = 4_194_304
+/// Maximum parameters or results in one function type.
+pub const MAX_TYPE_ARITY: u64 = 512
+/// Maximum locals (parameters plus declarations) in one function.
+pub const MAX_LOCALS: u64 = 4096
+/// Maximum structured-control nesting depth inside a function body (including the body itself).
+pub const MAX_BLOCK_DEPTH: u64 = 1024
+/// Maximum encoded bytes in one function body (1 MiB).
+pub const MAX_BODY_BYTES: u64 = 1_048_576
+/// Maximum decoded instructions across all function bodies in one module.
+pub const MAX_TOTAL_OPS: u64 = 262_144
+/// Maximum elements in a table (and in one element segment).
+pub const MAX_TABLE_SIZE: u64 = 100_000
+/// Maximum values on the interpreter operand stack.
+pub const MAX_VALUE_STACK: u64 = 65_536
+/// Maximum active structured-control labels across all call frames.
+pub const MAX_LABEL_STACK: u64 = 8_192
+/// Maximum active locals across all call frames.
+pub const MAX_ACTIVE_LOCALS: u64 = 65_536
+/// Maximum accumulated bytes for `env.log` and separately for `env.notify`.
+pub const MAX_LOG_BYTES: u64 = 65_536
+
+priv const MAX_TYPES: u64 = 1024
+priv const MAX_IMPORTS: u64 = 256
+priv const MAX_FUNCTIONS: u64 = 4096
+priv const MAX_GLOBALS: u64 = 1024
+priv const MAX_EXPORTS: u64 = 1024
+priv const MAX_ELEMS: u64 = 1024
+priv const MAX_ELEM_ENTRIES: u64 = 262_144
+priv const MAX_DATAS: u64 = 1024
+priv const MAX_LOCAL_DECLS: u64 = 4096
+priv const MAX_OPS_PER_FUNC: u64 = 131_072
+priv const MAX_BR_TABLES: u64 = 65_536
+priv const MAX_NAME_BYTES: u64 = 65_536
+
+/// Runtime trap: every WebAssembly-level fault is reported as this failure, never a host trap.
+@derive(Copy, Eq, Show)
+pub enum Trap {
+    Unreachable,
+    OutOfBounds,
+    DivByZero,
+    IntegerOverflow,
+    InvalidConversion,
+    CallStack,
+    Undefined,
+    TypeMismatch,
+    NoMemory,
+    BadFunction,
+    BadIndirectCall,
+    Fuel,
+    StackUnderflow,
+    Unsupported,
+}
+
+/// Category of a [[Error]] raised while loading or instantiating a module.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    BadMagic,
+    BadVersion,
+    Truncated,
+    Malformed,
+    Unsupported,
+    ImportNotAllowed,
+    ImportType,
+    MemoryLimit,
+    DataOutOfBounds,
+    TableOutOfBounds,
+    StartTrap,
+    TooLarge,
+}
+
+/// A module load / instantiation error; `offset` is the byte position when known.
+pub struct Error {
+    pub kind: ErrorKind,
+    pub offset: u64,
+    pub message: str,
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        s.push("wasm error (")
+        s.push(std.text.show(x.kind))
+        s.push(" at byte ")
+        s.push_u64(x.offset)
+        s.push("): ")
+        s.push(x.message)
+    }
+}
+
+/// Packs an `i32` into the raw `u64` value ABI (low 32 bits zero-extended).
+pub fn pack_i32(x: i32) -> u64 { x.to_u32().to_u64() }
+
+/// Unpacks an `i32` from the raw `u64` value ABI.
+pub fn unpack_i32(bits: u64) -> i32 { bits.to_u32().to_i32() }
+
+/// Packs `f32` bits into the raw `u64` value ABI.
+pub fn pack_f32(x: f32) -> u64 { std.f32.to_bits(x).to_u64() }
+
+/// Unpacks `f32` bits from the raw `u64` value ABI.
+pub fn unpack_f32(bits: u64) -> f32 { std.f32.from_bits(bits.to_u32()) }
+
+/// Packs `f64` bits into the raw `u64` value ABI.
+pub fn pack_f64(x: f64) -> u64 { std.f64.to_bits(x) }
+
+/// Unpacks `f64` bits from the raw `u64` value ABI.
+pub fn unpack_f64(bits: u64) -> f64 { std.f64.from_bits(bits) }
+
+/// Packs the plugin `transform` result convention: high 32 bits = pointer, low 32 = length.
+pub fn pack_u32_pair(hi: u32, lo: u32) -> u64 { (hi.to_u64() << 32) | lo.to_u64() }
+
+/// High 32 bits of the plugin `transform` result (output pointer).
+pub fn unpack_hi_u32(v: u64) -> u32 { (v >> 32).to_u32() }
+
+/// Low 32 bits of the plugin `transform` result (output length).
+pub fn unpack_lo_u32(v: u64) -> u32 { v.to_u32() }
+
+// ---------------------------------------------------------------------------
+// Module representation
+// ---------------------------------------------------------------------------
+
+priv const VT_I32: u8 = 0x7f
+priv const VT_I64: u8 = 0x7e
+priv const VT_F32: u8 = 0x7d
+priv const VT_F64: u8 = 0x7c
+priv const VT_EMPTY: i64 = -64
+priv const UNINIT_TABLE: u32 = 0xffff_ffff
+
+priv struct FuncType {
+    priv params: Vec<u8>
+    priv results: Vec<u8>
+}
+
+@derive(Copy)
+priv struct Limits {
+    priv min: u32
+    priv max: i64
+}
+
+priv struct Import {
+    priv module: str
+    priv name: str
+    priv type_idx: u32
+    priv host_kind: u8
+}
+
+@derive(Copy)
+priv struct GlobalDef {
+    priv valtype: u8
+    priv mutable: bool
+    priv init: u64
+}
+
+priv struct Export {
+    priv name: str
+    priv kind: u8
+    priv index: u32
+}
+
+priv struct ElemSeg {
+    priv offset: u64
+    priv funcs: Vec<u32>
+}
+
+priv struct DataSeg {
+    priv active: bool
+    priv offset: u64
+    priv bytes: Vec<u8>
+}
+
+/// One decoded instruction: `code` is the WASM opcode (0xFC sub-opcodes are 0x100 + sub,
+/// 0xFFFF marks an unsupported/unknown opcode). Immediates live in `a`, `b`, `c`.
+@derive(Copy)
+priv struct Op {
+    priv code: u16
+    priv a: i64
+    priv b: i64
+    priv c: i64
+}
+
+priv struct FuncCode {
+    priv ops: Vec<Op>
+    priv local_count: u32
+    priv param_count: u32
+    priv result_count: u32
+}
+
+/// Decoded (and structurally checked) WebAssembly module. Fields are private; use [[load]],
+/// [[instantiate]] and the [[Instance]] API.
+pub struct Module {
+    priv types: Vec<FuncType>
+    priv imports: Vec<Import>
+    priv other_imports: u32
+    priv num_import_funcs: u32
+    priv imported_tables: u32
+    priv imported_mems: u32
+    priv imported_globals: u32
+    priv func_type_idx: Vec<u32>
+    priv funcs: Vec<FuncCode>
+    priv tables: Vec<Limits>
+    priv memory: Option<Limits>
+    priv globals: Vec<GlobalDef>
+    priv exports: Vec<Export>
+    priv start: Option<u32>
+    priv elems: Vec<ElemSeg>
+    priv elem_entries: u64
+    priv datas: Vec<DataSeg>
+    priv br_tables: Vec<u32>
+}
+
+// ---------------------------------------------------------------------------
+// Byte decoding helpers
+// ---------------------------------------------------------------------------
+
+priv struct Decoder {
+    priv bytes: Vec<u8>
+    priv pos: u64
+    priv limit: u64
+}
+
+@inline
+priv fn valid_valtype(vt: u8) -> bool {
+    vt == VT_I32 || vt == VT_I64 || vt == VT_F32 || vt == VT_F64
+}
+
+priv fn Decoder.u8(mut d: Decoder) -> u8 fails { Error } {
+    if d.pos >= d.limit {
+        fail Error { kind: .Truncated, offset: d.pos, message: "unexpected end of module" }
+    }
+    let b = d.bytes[d.pos]
+    d.pos += 1
+    b
+}
+
+priv fn Decoder.uleb(mut d: Decoder, bits: u32) -> u64 fails { Error } {
+    let max_bytes: u64 = if bits <= 32 { 5 } else { 10 }
+    let res: u64 = 0
+    let shift: u64 = 0
+    let i: u64 = 0
+    while i < max_bytes {
+        let at = d.pos
+        let b = d.u8()?
+        let low: u64 = (b & 0x7f).to_u64()
+        if i + 1u64 == max_bytes {
+            if b & 0x80 != 0 {
+                fail Error { kind: .Malformed, offset: at, message: "integer representation too long" }
+            }
+            if bits <= 32 {
+                if low > 0x0f {
+                    fail Error { kind: .Malformed, offset: at, message: "integer too large" }
+                }
+                return res | (low << 28)
+            }
+            if low > 1 {
+                fail Error { kind: .Malformed, offset: at, message: "integer too large" }
+            }
+            return res | (low << 63)
+        }
+        res |= low << shift
+        if b & 0x80 == 0 { return res }
+        shift += 7
+        i += 1
+    }
+    fail Error { kind: .Malformed, offset: d.pos, message: "integer representation too long" }
+}
+
+priv fn Decoder.sleb(mut d: Decoder, bits: u32) -> i64 fails { Error } {
+    let max_bytes: u64 = if bits <= 33 { 5 } else { 10 }
+    let res: u64 = 0
+    let shift: u64 = 0
+    let i: u64 = 0
+    let b = d.u8()?
+    while i < max_bytes {
+        let at = d.pos - 1
+        let low: u64 = (b & 0x7f).to_u64()
+        if i + 1u64 == max_bytes {
+            if b & 0x80 != 0 {
+                fail Error { kind: .Malformed, offset: at, message: "integer representation too long" }
+            }
+            if bits <= 32 {
+                let full = res | (low << 28)
+                let top = (full >> 31) & 0x0f
+                if top != 0 && top != 0x0f {
+                    fail Error { kind: .Malformed, offset: at, message: "integer too large" }
+                }
+                return full.to_u32().to_i32().to_i64()
+            }
+            if bits <= 33 {
+                let full = res | (low << 28)
+                let top = (full >> 32) & 0x07
+                if top != 0 && top != 0x07 {
+                    fail Error { kind: .Malformed, offset: at, message: "integer too large" }
+                }
+                if (full >> 32) & 1 == 1 {
+                    return (full | ((~0u64) << 33)).to_i64()
+                }
+                return full.to_i64()
+            }
+            if low != 0 && low != 0x7f {
+                fail Error { kind: .Malformed, offset: at, message: "integer too large" }
+            }
+            let fin = if low == 0x7f { res | (1u64 << 63) } else { res }
+            return fin.to_i64()
+        }
+        res |= low << shift
+        shift += 7
+        i += 1
+        if b & 0x80 == 0 {
+            if (res >> (shift - 1u64)) & 1 == 1 {
+                res |= (~0u64) << shift
+            }
+            if bits <= 32 { return res.to_u32().to_i32().to_i64() }
+            return res.to_i64()
+        }
+        b = d.u8()?
+    }
+    fail Error { kind: .Malformed, offset: d.pos, message: "integer representation too long" }
+}
+
+priv fn Decoder.fixed_u32(mut d: Decoder) -> u32 fails { Error } {
+    let b0 = d.u8()?.to_u32()
+    let b1 = d.u8()?.to_u32()
+    let b2 = d.u8()?.to_u32()
+    let b3 = d.u8()?.to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn Decoder.fixed_u64(mut d: Decoder) -> u64 fails { Error } {
+    let lo = d.fixed_u32()?.to_u64()
+    let hi = d.fixed_u32()?.to_u64()
+    lo | (hi << 32)
+}
+
+priv fn Decoder.name(mut d: Decoder) -> str fails { Error } {
+    let at = d.pos
+    let n = d.uleb(32)?
+    if n > MAX_NAME_BYTES {
+        fail Error { kind: .TooLarge, offset: at, message: "name exceeds sandbox limit" }
+    }
+    if d.pos > d.limit || n > d.limit - d.pos {
+        fail Error { kind: .Truncated, offset: d.pos, message: "name extends past end of module" }
+    }
+    let start = d.pos
+    let v: Vec<u8> = []
+    for i in 0..n { v.push(d.bytes[start + i]) }
+    d.pos += n
+    std.text.from_utf8_slice(v) catch {
+        std.Malformed { .. } => fail Error { kind: .Malformed, offset: at, message: "name is not valid UTF-8" }
+    }
+}
+
+priv fn decode_limits(mut d: Decoder) -> Limits fails { Error } {
+    let at = d.pos
+    let flag = d.u8()?
+    let min = d.uleb(32)?
+    if flag == 0 {
+        return Limits { min: min.to_u32(), max: -1 }
+    }
+    if flag == 1 {
+        let high = d.uleb(32)?
+        if high < min {
+            fail Error { kind: .Malformed, offset: at, message: "limits minimum exceeds maximum" }
+        }
+        return Limits { min: min.to_u32(), max: high.to_i64() }
+    }
+    fail Error { kind: .Malformed, offset: at, message: "invalid limits flag" }
+}
+
+priv fn host_kind_of(module_name: str, field: str, params: [u8], results: [u8]) -> u8 {
+    if module_name != "env" || results.len() != 0 || params.len() != 2 { return 0 }
+    if params[0] != VT_I32 || params[1] != VT_I32 { return 0 }
+    if field == "log" { return 1 }
+    if field == "notify" { return 2 }
+    0
+}
+
+/// Constant expression: returns `(valtype tag, canonical bits)`, ends with `end`.
+priv fn decode_const_expr(mut d: Decoder) -> (u8, u64) fails { Error } {
+    let at = d.pos
+    let op = d.u8()?
+    let tag: u8 = 0
+    let val: u64 = 0
+    if op == 0x41 {
+        tag = VT_I32
+        val = d.sleb(32)?.to_u32().to_u64()
+    } else if op == 0x42 {
+        tag = VT_I64
+        val = d.sleb(64)?.to_u64()
+    } else if op == 0x43 {
+        tag = VT_F32
+        val = d.fixed_u32()?.to_u64()
+    } else if op == 0x44 {
+        tag = VT_F64
+        val = d.fixed_u64()?
+    } else if op == 0x23 {
+        fail Error { kind: .Unsupported, offset: at, message: "global.get in constant expression is not supported" }
+    } else if op == 0xd0 || op == 0xd2 {
+        fail Error { kind: .Unsupported, offset: at, message: "reference constant is not supported" }
+    } else {
+        fail Error { kind: .Malformed, offset: at, message: "invalid constant expression" }
+    }
+    let tail = d.u8()?
+    if tail != 0x0b {
+        fail Error { kind: .Malformed, offset: d.pos - 1u64, message: "constant expression must end with end" }
+    }
+    (tag, val)
+}
+
+// ---------------------------------------------------------------------------
+// Section decoding
+// ---------------------------------------------------------------------------
+
+priv fn decode_section_types(mut d: Decoder, mut m: Module, sec_end: u64) fails { Error } {
+    let count = d.uleb(32)?
+    if count > MAX_TYPES {
+        fail Error { kind: .TooLarge, offset: d.pos, message: "type count exceeds sandbox limit" }
+    }
+    if count > sec_end - d.pos {
+        fail Error { kind: .Truncated, offset: d.pos, message: "type count exceeds section size" }
+    }
+    for _ in 0..count {
+        let at = d.pos
+        let form = d.u8()?
+        if form != 0x60 {
+            fail Error { kind: .Malformed, offset: at, message: "expected function type (0x60)" }
+        }
+        let np = d.uleb(32)?
+        if np > MAX_TYPE_ARITY {
+            fail Error { kind: .TooLarge, offset: d.pos, message: "too many parameters in function type" }
+        }
+        if np > sec_end - d.pos {
+            fail Error { kind: .Truncated, offset: d.pos, message: "parameter count exceeds section size" }
+        }
+        let params: Vec<u8> = []
+        for _ in 0..np {
+            let vt = d.u8()?
+            if !valid_valtype(vt) {
+                fail Error { kind: .Malformed, offset: d.pos - 1u64, message: "invalid value type" }
+            }
+            params.push(vt)
+        }
+        let nr = d.uleb(32)?
+        if nr > MAX_TYPE_ARITY {
+            fail Error { kind: .TooLarge, offset: d.pos, message: "too many results in function type" }
+        }
+        if nr > sec_end - d.pos {
+            fail Error { kind: .Truncated, offset: d.pos, message: "result count exceeds section size" }
+        }
+        let results: Vec<u8> = []
+        for _ in 0..nr {
+            let vt = d.u8()?
+            if !valid_valtype(vt) {
+                fail Error { kind: .Malformed, offset: d.pos - 1u64, message: "invalid value type" }
+            }
+            results.push(vt)
+        }
+        m.types.push(FuncType { params: params, results: results })
+    }
+}
+
+priv fn decode_section_imports(mut d: Decoder, mut m: Module, sec_end: u64) fails { Error } {
+    let count = d.uleb(32)?
+    if count > MAX_IMPORTS {
+        fail Error { kind: .TooLarge, offset: d.pos, message: "import count exceeds sandbox limit" }
+    }
+    if count > sec_end - d.pos {
+        fail Error { kind: .Truncated, offset: d.pos, message: "import count exceeds section size" }
+    }
+    for _ in 0..count {
+        let at = d.pos
+        let mod_name = d.name()?
+        let field = d.name()?
+        let kind = d.u8()?
+        if kind == 0 {
+            let ti = d.uleb(32)?
+            if ti >= m.types.len() {
+                fail Error { kind: .Malformed, offset: at, message: "unknown type index in import" }
+            }
+            let idx = ti
+            let hk: u8 = host_kind_of(mod_name, field, m.types[idx].params.view_of(), m.types[idx].results.view_of())
+            m.imports.push(Import { module: mod_name, name: field, type_idx: ti.to_u32(), host_kind: hk })
+            m.num_import_funcs += 1
+        } else if kind == 1 {
+            let et = d.u8()?
+            if et != 0x70 {
+                fail Error { kind: .Unsupported, offset: at, message: "only funcref tables are supported" }
+            }
+            let lim = decode_limits(mut d)?
+            if lim.min.to_u64() > MAX_TABLE_SIZE || (lim.max >= 0 && lim.max.to_u64() > MAX_TABLE_SIZE) {
+                fail Error { kind: .TooLarge, offset: at, message: "imported table exceeds sandbox limit" }
+            }
+            m.other_imports += 1
+            m.imported_tables += 1
+        } else if kind == 2 {
+            let lim = decode_limits(mut d)?
+            if lim.min.to_u64() > MAX_PAGES {
+                fail Error { kind: .MemoryLimit, offset: at, message: "imported memory exceeds the 256-page sandbox limit" }
+            }
+            m.other_imports += 1
+            m.imported_mems += 1
+        } else if kind == 3 {
+            let vt = d.u8()?
+            let mu = d.u8()?
+            if !valid_valtype(vt) || (mu != 0 && mu != 1) {
+                fail Error { kind: .Malformed, offset: at, message: "invalid global import type" }
+            }
+            m.other_imports += 1
+            m.imported_globals += 1
+        } else {
+            fail Error { kind: .Malformed, offset: at, message: "invalid import kind" }
+        }
+    }
+}
+
+priv fn decode_section_functions(mut d: Decoder, mut m: Module, sec_end: u64) fails { Error } {
+    let count = d.uleb(32)?
+    if count > MAX_FUNCTIONS || m.num_import_funcs.to_u64() + count > MAX_FUNCTIONS {
+        fail Error { kind: .TooLarge, offset: d.pos, message: "function count exceeds sandbox limit" }
+    }
+    if count > sec_end - d.pos {
+        fail Error { kind: .Truncated, offset: d.pos, message: "function count exceeds section size" }
+    }
+    for _ in 0..count {
+        let at = d.pos
+        let ti = d.uleb(32)?
+        if ti >= m.types.len() {
+            fail Error { kind: .Malformed, offset: at, message: "unknown type index in function section" }
+        }
+        m.func_type_idx.push(ti.to_u32())
+    }
+}
+
+priv fn decode_section_tables(mut d: Decoder, mut m: Module, sec_end: u64) fails { Error } {
+    let count = d.uleb(32)?
+    if count + m.imported_tables.to_u64() > 1u64 {
+        fail Error { kind: .Unsupported, offset: d.pos, message: "multiple tables are not supported" }
+    }
+    if count > sec_end - d.pos {
+        fail Error { kind: .Truncated, offset: d.pos, message: "table count exceeds section size" }
+    }
+    for _ in 0..count {
+        let at = d.pos
+        let et = d.u8()?
+        if et != 0x70 {
+            fail Error { kind: .Unsupported, offset: at, message: "only funcref tables are supported" }
+        }
+        let lim = decode_limits(mut d)?
+        if lim.min.to_u64() > MAX_TABLE_SIZE || (lim.max >= 0 && lim.max.to_u64() > MAX_TABLE_SIZE) {
+            fail Error { kind: .TooLarge, offset: at, message: "table exceeds sandbox limit" }
+        }
+        m.tables.push(lim)
+    }
+}
+
+priv fn decode_section_memories(mut d: Decoder, mut m: Module, sec_end: u64) fails { Error } {
+    let at = d.pos
+    let count = d.uleb(32)?
+    if count + m.imported_mems.to_u64() > 1u64 {
+        fail Error { kind: .Malformed, offset: at, message: "multiple memories are not supported" }
+    }
+    if count > sec_end - d.pos {
+        fail Error { kind: .Truncated, offset: d.pos, message: "memory count exceeds section size" }
+    }
+    for _ in 0..count {
+        let lim = decode_limits(mut d)?
+        if lim.min.to_u64() > MAX_PAGES {
+            fail Error { kind: .MemoryLimit, offset: at, message: "initial memory exceeds the 256-page sandbox limit" }
+        }
+        let capped_max: i64 = if lim.max >= 0 && lim.max.to_u64() > MAX_PAGES { MAX_PAGES.to_i64() } else { lim.max }
+        m.memory = .Some(Limits { min: lim.min, max: capped_max })
+    }
+}
+
+priv fn decode_section_globals(mut d: Decoder, mut m: Module, sec_end: u64) fails { Error } {
+    let count = d.uleb(32)?
+    if count > MAX_GLOBALS || m.imported_globals.to_u64() + count > MAX_GLOBALS {
+        fail Error { kind: .TooLarge, offset: d.pos, message: "global count exceeds sandbox limit" }
+    }
+    if count > sec_end - d.pos {
+        fail Error { kind: .Truncated, offset: d.pos, message: "global count exceeds section size" }
+    }
+    for _ in 0..count {
+        let at = d.pos
+        let vt = d.u8()?
+        if !valid_valtype(vt) {
+            fail Error { kind: .Malformed, offset: at, message: "invalid global value type" }
+        }
+        let mu = d.u8()?
+        if mu != 0 && mu != 1 {
+            fail Error { kind: .Malformed, offset: at, message: "invalid global mutability" }
+        }
+        let (itag, init) = decode_const_expr(mut d)?
+        if itag != vt {
+            fail Error { kind: .Malformed, offset: at, message: "global initializer type mismatch" }
+        }
+        m.globals.push(GlobalDef { valtype: vt, mutable: mu == 1, init: init })
+    }
+}
+
+priv fn decode_section_exports(mut d: Decoder, mut m: Module, sec_end: u64) fails { Error } {
+    let count = d.uleb(32)?
+    if count > MAX_EXPORTS {
+        fail Error { kind: .TooLarge, offset: d.pos, message: "export count exceeds sandbox limit" }
+    }
+    if count > sec_end - d.pos {
+        fail Error { kind: .Truncated, offset: d.pos, message: "export count exceeds section size" }
+    }
+    for _ in 0..count {
+        let at = d.pos
+        let name = d.name()?
+        let kind = d.u8()?
+        if kind > 3 {
+            fail Error { kind: .Malformed, offset: at, message: "invalid export kind" }
+        }
+        let idx = d.uleb(32)?
+        m.exports.push(Export { name: name, kind: kind, index: idx.to_u32() })
+    }
+}
+
+priv fn decode_section_start(mut d: Decoder, mut m: Module, sec_end: u64) fails { Error } {
+    let at = d.pos
+    let idx = d.uleb(32)?
+    if d.pos > sec_end {
+        fail Error { kind: .Truncated, offset: at, message: "start section truncated" }
+    }
+    m.start = .Some(idx.to_u32())
+}
+
+priv fn decode_section_elements(mut d: Decoder, mut m: Module, sec_end: u64) fails { Error } {
+    let count = d.uleb(32)?
+    if count > MAX_ELEMS {
+        fail Error { kind: .TooLarge, offset: d.pos, message: "element segment count exceeds sandbox limit" }
+    }
+    if count > sec_end - d.pos {
+        fail Error { kind: .Truncated, offset: d.pos, message: "element count exceeds section size" }
+    }
+    for _ in 0..count {
+        let at = d.pos
+        let flags = d.uleb(32)?
+        if flags != 0 {
+            fail Error { kind: .Unsupported, offset: at, message: "only active element segments (flags 0) are supported" }
+        }
+        let (tag, off) = decode_const_expr(mut d)?
+        if tag != VT_I32 {
+            fail Error { kind: .Malformed, offset: at, message: "element offset must be an i32 constant" }
+        }
+        let n = d.uleb(32)?
+        if n > MAX_TABLE_SIZE || n > MAX_ELEM_ENTRIES || m.elem_entries + n > MAX_ELEM_ENTRIES {
+            fail Error { kind: .TooLarge, offset: d.pos, message: "element segment exceeds sandbox limit" }
+        }
+        if n > sec_end - d.pos {
+            fail Error { kind: .Truncated, offset: d.pos, message: "element function list exceeds section size" }
+        }
+        let fns: Vec<u32> = []
+        for _ in 0..n { fns.push(d.uleb(32)?.to_u32()) }
+        m.elem_entries += n
+        m.elems.push(ElemSeg { offset: off, funcs: fns })
+    }
+}
+
+priv fn decode_section_datas(mut d: Decoder, mut m: Module, sec_end: u64) fails { Error } {
+    let count = d.uleb(32)?
+    if count > MAX_DATAS {
+        fail Error { kind: .TooLarge, offset: d.pos, message: "data segment count exceeds sandbox limit" }
+    }
+    if count > sec_end - d.pos {
+        fail Error { kind: .Truncated, offset: d.pos, message: "data segment count exceeds section size" }
+    }
+    for _ in 0..count {
+        let at = d.pos
+        let flags = d.uleb(32)?
+        if flags == 1 {
+            let n = d.uleb(32)?
+            if n > MAX_MODULE_BYTES {
+                fail Error { kind: .TooLarge, offset: d.pos, message: "data segment exceeds sandbox limit" }
+            }
+            if n > sec_end - d.pos {
+                fail Error { kind: .Truncated, offset: d.pos, message: "passive data segment exceeds section size" }
+            }
+            d.pos += n
+            let empty: Vec<u8> = []
+            m.datas.push(DataSeg { active: false, offset: 0, bytes: empty })
+        } else if flags == 0 || flags == 2 {
+            if flags == 2 {
+                let mi = d.uleb(32)?
+                if mi != 0 {
+                    fail Error { kind: .Malformed, offset: at, message: "data segment memory index must be 0" }
+                }
+            }
+            let (tag, off) = decode_const_expr(mut d)?
+            if tag != VT_I32 {
+                fail Error { kind: .Malformed, offset: at, message: "data offset must be an i32 constant" }
+            }
+            let n = d.uleb(32)?
+            if n > MAX_MODULE_BYTES {
+                fail Error { kind: .TooLarge, offset: d.pos, message: "data segment exceeds sandbox limit" }
+            }
+            if n > sec_end - d.pos {
+                fail Error { kind: .Truncated, offset: d.pos, message: "data segment exceeds section size" }
+            }
+            let data: Vec<u8> = []
+            for _ in 0..n { data.push(d.u8()?) }
+            m.datas.push(DataSeg { active: true, offset: off, bytes: data })
+        } else {
+            fail Error { kind: .Unsupported, offset: at, message: "unsupported data segment flags" }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Function body decoding (structured control flow resolved to jump targets)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Ctrl {
+    priv kind: u8
+    priv opener_pc: u64
+    priv arity: u32
+    priv else_pc: i64
+    priv has_else: bool
+}
+
+priv fn decode_blocktype(mut d: Decoder, types: [FuncType]) -> i64 fails { Error } {
+    let at = d.pos
+    let b = d.u8()?
+    if b == 0x40 { return VT_EMPTY }
+    if b == 0x7f { return -1 }
+    if b == 0x7e { return -2 }
+    if b == 0x7d { return -3 }
+    if b == 0x7c { return -4 }
+    if b < 0x40 {
+        if b.to_u64() >= types.len() {
+            fail Error { kind: .Malformed, offset: at, message: "unknown block type index" }
+        }
+        return b.to_i64()
+    }
+    if b < 0x80 {
+        fail Error { kind: .Malformed, offset: at, message: "invalid block type" }
+    }
+    d.pos = at
+    let idx = d.sleb(33)?
+    if idx < 0 || idx.to_u64() >= types.len() {
+        fail Error { kind: .Malformed, offset: at, message: "unknown block type index" }
+    }
+    idx
+}
+
+/// `(params, results)` counts of a block type (`< 0` encodes an inline value type or void).
+priv fn blocktype_counts(bt: i64, types: [FuncType]) -> (u32, u32) {
+    if bt == VT_EMPTY { return (0, 0) }
+    if bt < 0 { return (0, 1) }
+    let t = bt.to_u64()
+    (types[t].params.len().to_u32(), types[t].results.len().to_u32())
+}
+
+priv fn decode_body(mut d: Decoder, body_end: u64, local_count: u32, result_count: u32, total_funcs: u64, types: [FuncType], globals_count: u64, budget: u64, mut br_tables: Vec<u32>) -> Vec<Op> fails { Error } {
+    let ops: Vec<Op> = []
+    let ctrls: Vec<Ctrl> = []
+    ctrls.push(Ctrl { kind: 0, opener_pc: 0, arity: result_count, else_pc: -1, has_else: false })
+    let running: bool = true
+    let unsupported: bool = false
+    while running {
+        if d.pos >= body_end {
+            fail Error { kind: .Truncated, offset: d.pos, message: "function body is missing its end" }
+        }
+        if ops.len() >= budget {
+            fail Error { kind: .TooLarge, offset: d.pos, message: "function has too many instructions" }
+        }
+        let op_at = d.pos
+        let pc: u64 = ops.len()
+        let opcode = d.u8()?
+        if opcode == 0x00 || opcode == 0x01 {
+            ops.push(Op { code: opcode.to_u16(), a: 0, b: 0, c: 0 })
+        } else if opcode == 0x0b {
+            if ctrls.len() == 1 {
+                ops.push(Op { code: 0x0b, a: 0, b: 0, c: 0 })
+                ctrls.truncate(0)
+                running = false
+            } else {
+                let frame = ctrls[ctrls.len() - 1u64]
+                ctrls.truncate(ctrls.len() - 1u64)
+                let end_pc: i64 = pc.to_i64()
+                ops[frame.opener_pc].b = end_pc
+                if frame.kind == 3 {
+                    ops[frame.opener_pc].a = frame.else_pc
+                    if frame.else_pc >= 0 {
+                        ops[frame.else_pc.to_u64()].a = end_pc
+                    }
+                }
+                ops.push(Op { code: 0x0b, a: 0, b: 0, c: 0 })
+            }
+        } else if opcode == 0x02 || opcode == 0x03 {
+            if ctrls.len() + 1u64 > MAX_BLOCK_DEPTH {
+                fail Error { kind: .TooLarge, offset: op_at, message: "block nesting exceeds sandbox limit" }
+            }
+            let bt = decode_blocktype(mut d, types)?
+            let (nparams, nres) = blocktype_counts(bt, types)
+            let arity: u32 = if opcode == 0x03 { nparams } else { nres }
+            let kind: u8 = if opcode == 0x02 { 1 } else { 2 }
+            ops.push(Op { code: opcode.to_u16(), a: 0, b: 0, c: bt })
+            ctrls.push(Ctrl { kind: kind, opener_pc: pc, arity: arity, else_pc: -1, has_else: false })
+        } else if opcode == 0x04 {
+            if ctrls.len() + 1u64 > MAX_BLOCK_DEPTH {
+                fail Error { kind: .TooLarge, offset: op_at, message: "block nesting exceeds sandbox limit" }
+            }
+            let bt = decode_blocktype(mut d, types)?
+            let (_nparams, nres) = blocktype_counts(bt, types)
+            ops.push(Op { code: 0x04, a: -1, b: 0, c: bt })
+            ctrls.push(Ctrl { kind: 3, opener_pc: pc, arity: nres, else_pc: -1, has_else: false })
+        } else if opcode == 0x05 {
+            let n = ctrls.len()
+            if n <= 1u64 {
+                fail Error { kind: .Malformed, offset: op_at, message: "else without matching if" }
+            }
+            let frame = ctrls[n - 1u64]
+            if frame.kind != 3 || frame.has_else {
+                fail Error { kind: .Malformed, offset: op_at, message: "unexpected else" }
+            }
+            let patched = frame
+            patched.has_else = true
+            patched.else_pc = pc.to_i64()
+            ctrls[n - 1u64] = patched
+            ops.push(Op { code: 0x05, a: 0, b: 0, c: 0 })
+        } else if opcode == 0x0c || opcode == 0x0d {
+            let depth = d.uleb(32)?
+            if depth >= ctrls.len() {
+                fail Error { kind: .Malformed, offset: op_at, message: "branch depth out of range" }
+            }
+            ops.push(Op { code: opcode.to_u16(), a: depth.to_i64(), b: 0, c: 0 })
+        } else if opcode == 0x0e {
+            let count = d.uleb(32)?
+            if count > MAX_BR_TABLES || br_tables.len() + count > MAX_BR_TABLES {
+                fail Error { kind: .TooLarge, offset: op_at, message: "br_table exceeds sandbox limit" }
+            }
+            if count > body_end - d.pos {
+                fail Error { kind: .Truncated, offset: d.pos, message: "br_table targets exceed function body" }
+            }
+            let offset: u64 = br_tables.len()
+            for _ in 0..count {
+                let depth = d.uleb(32)?
+                if depth >= ctrls.len() {
+                    fail Error { kind: .Malformed, offset: op_at, message: "br_table depth out of range" }
+                }
+                br_tables.push(depth.to_u32())
+            }
+            let def = d.uleb(32)?
+            if def >= ctrls.len() {
+                fail Error { kind: .Malformed, offset: op_at, message: "br_table default depth out of range" }
+            }
+            ops.push(Op { code: 0x0e, a: offset.to_i64(), b: count.to_i64(), c: def.to_i64() })
+        } else if opcode == 0x0f {
+            ops.push(Op { code: 0x0f, a: 0, b: 0, c: 0 })
+        } else if opcode == 0x10 {
+            let fidx = d.uleb(32)?
+            if fidx >= total_funcs {
+                fail Error { kind: .Malformed, offset: op_at, message: "call target out of range" }
+            }
+            ops.push(Op { code: 0x10, a: fidx.to_i64(), b: 0, c: 0 })
+        } else if opcode == 0x11 {
+            let ti = d.uleb(32)?
+            if ti >= types.len() {
+                fail Error { kind: .Malformed, offset: op_at, message: "call_indirect type index out of range" }
+            }
+            let tbl = d.uleb(32)?
+            if tbl != 0 {
+                fail Error { kind: .Malformed, offset: op_at, message: "call_indirect table index must be 0" }
+            }
+            ops.push(Op { code: 0x11, a: ti.to_i64(), b: 0, c: 0 })
+        } else if opcode == 0x1a || opcode == 0x1b {
+            ops.push(Op { code: opcode.to_u16(), a: 0, b: 0, c: 0 })
+        } else if opcode == 0x1c {
+            let n = d.uleb(32)?
+            if n > MAX_TYPE_ARITY {
+                fail Error { kind: .TooLarge, offset: d.pos, message: "typed select exceeds sandbox limit" }
+            }
+            if n > body_end - d.pos {
+                fail Error { kind: .Truncated, offset: d.pos, message: "select types exceed function body" }
+            }
+            for _ in 0..n {
+                let vt = d.u8()?
+                if !valid_valtype(vt) {
+                    fail Error { kind: .Malformed, offset: d.pos - 1u64, message: "invalid select value type" }
+                }
+            }
+            ops.push(Op { code: 0x1b, a: 0, b: 0, c: 0 })
+        } else if opcode >= 0x20 && opcode <= 0x22 {
+            let idx = d.uleb(32)?
+            if idx >= local_count.to_u64() {
+                fail Error { kind: .Malformed, offset: op_at, message: "local index out of range" }
+            }
+            ops.push(Op { code: opcode.to_u16(), a: idx.to_i64(), b: 0, c: 0 })
+        } else if opcode == 0x23 || opcode == 0x24 {
+            let idx = d.uleb(32)?
+            if idx >= globals_count {
+                fail Error { kind: .Malformed, offset: op_at, message: "global index out of range" }
+            }
+            ops.push(Op { code: opcode.to_u16(), a: idx.to_i64(), b: 0, c: 0 })
+        } else if opcode >= 0x28 && opcode <= 0x3e {
+            let _align = d.uleb(32)?
+            let offset = d.uleb(32)?
+            ops.push(Op { code: opcode.to_u16(), a: offset.to_i64(), b: 0, c: 0 })
+        } else if opcode == 0x3f || opcode == 0x40 {
+            let mi = d.u8()?
+            if mi != 0 {
+                fail Error { kind: .Malformed, offset: op_at, message: "memory index must be 0" }
+            }
+            ops.push(Op { code: opcode.to_u16(), a: 0, b: 0, c: 0 })
+        } else if opcode == 0x41 {
+            let v = d.sleb(32)?
+            ops.push(Op { code: 0x41, a: v.to_u32().to_u64().to_i64(), b: 0, c: 0 })
+        } else if opcode == 0x42 {
+            let v = d.sleb(64)?
+            ops.push(Op { code: 0x42, a: v, b: 0, c: 0 })
+        } else if opcode == 0x43 {
+            let v = d.fixed_u32()?
+            ops.push(Op { code: 0x43, a: v.to_i64(), b: 0, c: 0 })
+        } else if opcode == 0x44 {
+            let v = d.fixed_u64()?
+            ops.push(Op { code: 0x44, a: v.to_i64(), b: 0, c: 0 })
+        } else if opcode >= 0x45 && opcode <= 0xc4 {
+            ops.push(Op { code: opcode.to_u16(), a: 0, b: 0, c: 0 })
+        } else if opcode == 0xfc {
+            let sub = d.uleb(32)?
+            if sub <= 7u64 {
+                ops.push(Op { code: (0x100u16 + sub.to_u16()), a: 0, b: 0, c: 0 })
+            } else if sub == 10u64 {
+                let dst = d.uleb(32)?
+                let src = d.uleb(32)?
+                if dst != 0 || src != 0 {
+                    fail Error { kind: .Unsupported, offset: op_at, message: "multi-memory is not supported" }
+                }
+                ops.push(Op { code: 0x010a, a: 0, b: 0, c: 0 })
+            } else if sub == 11u64 {
+                let mi = d.uleb(32)?
+                if mi != 0 {
+                    fail Error { kind: .Unsupported, offset: op_at, message: "multi-memory is not supported" }
+                }
+                ops.push(Op { code: 0x010b, a: 0, b: 0, c: 0 })
+            } else {
+                unsupported = true
+                running = false
+            }
+        } else {
+            // Unknown or unsupported opcode: keep the module loadable; calling this function
+            // traps `Trap.Unsupported` instead of mis-decoding the rest of the body.
+            unsupported = true
+            running = false
+        }
+    }
+    if unsupported {
+        d.pos = body_end
+        let bad: Vec<Op> = [Op { code: 0xffff, a: 0, b: 0, c: 0 }]
+        return bad
+    }
+    ops
+}
+
+priv fn decode_section_code(mut d: Decoder, mut m: Module, sec_end: u64) fails { Error } {
+    let at = d.pos
+    let count = d.uleb(32)?
+    if count != m.func_type_idx.len() {
+        fail Error { kind: .Malformed, offset: at, message: "function and code section have inconsistent lengths" }
+    }
+    if count > MAX_FUNCTIONS || m.num_import_funcs.to_u64() + count > MAX_FUNCTIONS {
+        fail Error { kind: .TooLarge, offset: d.pos, message: "function count exceeds sandbox limit" }
+    }
+    if count > sec_end - d.pos {
+        fail Error { kind: .Truncated, offset: d.pos, message: "code count exceeds section size" }
+    }
+    let total_funcs: u64 = m.num_import_funcs.to_u64() + count
+    let ops_used: u64 = 0
+    for fi in 0..count {
+        let body_size = d.uleb(32)?
+        if body_size > MAX_BODY_BYTES {
+            fail Error { kind: .TooLarge, offset: d.pos, message: "function body exceeds sandbox limit" }
+        }
+        if body_size > sec_end - d.pos {
+            fail Error { kind: .Truncated, offset: d.pos, message: "function body exceeds code section" }
+        }
+        let body_end = d.pos + body_size
+        let remaining_total: u64 = if ops_used >= MAX_TOTAL_OPS { 0 } else { MAX_TOTAL_OPS - ops_used }
+        let budget: u64 = if remaining_total < MAX_OPS_PER_FUNC { remaining_total } else { MAX_OPS_PER_FUNC }
+        if budget == 0 {
+            fail Error { kind: .TooLarge, offset: d.pos, message: "module instruction budget exceeded" }
+        }
+        let body_limit = d.limit
+        d.limit = body_end
+        let tidx = m.func_type_idx[fi].to_u64()
+        let np: u64 = m.types[tidx].params.len()
+        let nr: u64 = m.types[tidx].results.len()
+        let ndecl = d.uleb(32)?
+        if ndecl > MAX_LOCAL_DECLS {
+            fail Error { kind: .TooLarge, offset: d.pos, message: "too many local declarations" }
+        }
+        if ndecl > body_end - d.pos {
+            fail Error { kind: .Truncated, offset: d.pos, message: "local declarations exceed function body" }
+        }
+        let extra: u64 = 0
+        for _ in 0..ndecl {
+            let c = d.uleb(32)?
+            let vt = d.u8()?
+            if !valid_valtype(vt) {
+                fail Error { kind: .Malformed, offset: d.pos - 1u64, message: "invalid local value type" }
+            }
+            if c > MAX_LOCALS || extra + c > MAX_LOCALS {
+                fail Error { kind: .TooLarge, offset: d.pos, message: "too many locals" }
+            }
+            extra += c
+        }
+        let lc: u64 = np + extra
+        if lc > MAX_LOCALS {
+            fail Error { kind: .TooLarge, offset: d.pos, message: "too many locals" }
+        }
+        let ops = decode_body(mut d, body_end, lc.to_u32(), nr.to_u32(), total_funcs, m.types.view_of(), m.globals.len(), budget, mut m.br_tables)?
+        if d.pos != body_end {
+            fail Error { kind: .Malformed, offset: d.pos, message: "function body size mismatch" }
+        }
+        d.limit = body_limit
+        ops_used += ops.len()
+        if ops_used > MAX_TOTAL_OPS {
+            fail Error { kind: .TooLarge, offset: d.pos, message: "module instruction budget exceeded" }
+        }
+        m.funcs.push(FuncCode { ops: ops, local_count: lc.to_u32(), param_count: np.to_u32(), result_count: nr.to_u32() })
+    }
+}
+
+priv fn validate_module(m: Module) fails { Error } {
+    let total_funcs: u64 = m.num_import_funcs.to_u64() + m.func_type_idx.len()
+    if m.funcs.len() != m.func_type_idx.len() {
+        fail Error { kind: .Malformed, offset: 0, message: "function and code section have inconsistent lengths" }
+    }
+    for i in 0..m.func_type_idx.len() {
+        let ti = m.func_type_idx[i].to_u64()
+        if ti >= m.types.len() {
+            fail Error { kind: .Malformed, offset: 0, message: "function type index out of range" }
+        }
+    }
+    let table_total: u64 = m.tables.len() + m.imported_tables.to_u64()
+    let mem_total: u64 = (if m.memory is .Some(_) { 1 } else { 0 }) + m.imported_mems.to_u64()
+    let global_total: u64 = m.globals.len() + m.imported_globals.to_u64()
+    if total_funcs > MAX_FUNCTIONS || global_total > MAX_GLOBALS {
+        fail Error { kind: .TooLarge, offset: 0, message: "module exceeds sandbox count limits" }
+    }
+    if table_total > 1 {
+        fail Error { kind: .Unsupported, offset: 0, message: "multiple tables are not supported" }
+    }
+    if mem_total > 1 {
+        fail Error { kind: .Malformed, offset: 0, message: "multiple memories are not supported" }
+    }
+    for i in 0..m.exports.len() {
+        let kind = m.exports[i].kind
+        let idx = m.exports[i].index.to_u64()
+        if kind == 0 {
+            if idx >= total_funcs {
+                fail Error { kind: .Malformed, offset: 0, message: "export function index out of range" }
+            }
+        } else if kind == 1 {
+            if idx != 0 || table_total == 0 {
+                fail Error { kind: .Malformed, offset: 0, message: "export table index out of range" }
+            }
+        } else if kind == 2 {
+            if idx != 0 || mem_total == 0 {
+                fail Error { kind: .Malformed, offset: 0, message: "export memory index out of range" }
+            }
+        } else {
+            if idx >= global_total {
+                fail Error { kind: .Malformed, offset: 0, message: "export global index out of range" }
+            }
+        }
+    }
+    if m.start is .Some(sfi) {
+        let s = sfi.to_u64()
+        if s >= total_funcs {
+            fail Error { kind: .Malformed, offset: 0, message: "start function index out of range" }
+        }
+        let tidx: u64 = if s < m.num_import_funcs.to_u64() {
+            m.imports[s].type_idx.to_u64()
+        } else {
+            m.func_type_idx[s - m.num_import_funcs.to_u64()].to_u64()
+        }
+        if m.types[tidx].params.len() != 0 || m.types[tidx].results.len() != 0 {
+            fail Error { kind: .Malformed, offset: 0, message: "start function must have type () -> ()" }
+        }
+    }
+    let mem_pages: u64 = 0
+    let has_mem: bool = false
+    if m.memory is .Some(lim) {
+        has_mem = true
+        mem_pages = lim.min.to_u64()
+    }
+    let mem_len: u64 = mem_pages * PAGE_SIZE
+    for d in m.datas {
+        if d.active {
+            if !has_mem {
+                fail Error { kind: .DataOutOfBounds, offset: 0, message: "active data segment requires memory" }
+            }
+            let off = d.offset
+            let n = d.bytes.len()
+            if off > mem_len || n > mem_len - off {
+                fail Error { kind: .DataOutOfBounds, offset: 0, message: "data segment does not fit in memory" }
+            }
+        }
+    }
+    let has_table: bool = m.tables.len() > 0
+    let table_len: u64 = if has_table { m.tables[0].min.to_u64() } else { 0 }
+    for e in m.elems {
+        if !has_table {
+            fail Error { kind: .TableOutOfBounds, offset: 0, message: "element segment without a table" }
+        }
+        let off = e.offset
+        let n = e.funcs.len()
+        if off > table_len || n > table_len - off {
+            fail Error { kind: .TableOutOfBounds, offset: 0, message: "element segment does not fit in table" }
+        }
+        for i in 0..n {
+            if e.funcs[i].to_u64() >= total_funcs {
+                fail Error { kind: .Malformed, offset: 0, message: "element function index out of range" }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public loading entry point
+// ---------------------------------------------------------------------------
+
+/// Decodes a WebAssembly binary and checks its structure. Malformed input fails with an [[Error]].
+pub fn load(bytes: [u8]) -> Module fails { Error } {
+    if bytes.len() > MAX_MODULE_BYTES {
+        fail Error { kind: .TooLarge, offset: 0, message: "module exceeds the 4 MiB sandbox limit" }
+    }
+    if bytes.len() < 4u64 {
+        fail Error { kind: .Truncated, offset: bytes.len(), message: "module shorter than magic header" }
+    }
+    if bytes[0] != 0x00 || bytes[1] != 0x61 || bytes[2] != 0x73 || bytes[3] != 0x6d {
+        fail Error { kind: .BadMagic, offset: 0, message: "not a WebAssembly binary (bad magic)" }
+    }
+    if bytes.len() < 8u64 {
+        fail Error { kind: .Truncated, offset: bytes.len(), message: "module shorter than version header" }
+    }
+    if bytes[4] != 0x01 || bytes[5] != 0x00 || bytes[6] != 0x00 || bytes[7] != 0x00 {
+        fail Error { kind: .BadVersion, offset: 4, message: "unsupported WebAssembly version" }
+    }
+    let d = Decoder { bytes: bytes.to_vec(), pos: 8, limit: bytes.len() }
+    let empty_types: Vec<FuncType> = []
+    let empty_imports: Vec<Import> = []
+    let empty_func_idx: Vec<u32> = []
+    let empty_funcs: Vec<FuncCode> = []
+    let empty_tables: Vec<Limits> = []
+    let empty_globals: Vec<GlobalDef> = []
+    let empty_exports: Vec<Export> = []
+    let empty_elems: Vec<ElemSeg> = []
+    let empty_datas: Vec<DataSeg> = []
+    let empty_br: Vec<u32> = []
+    let m = Module {
+        types: empty_types
+        imports: empty_imports
+        other_imports: 0
+        num_import_funcs: 0
+        imported_tables: 0
+        imported_mems: 0
+        imported_globals: 0
+        func_type_idx: empty_func_idx
+        funcs: empty_funcs
+        tables: empty_tables
+        memory: .None
+        globals: empty_globals
+        exports: empty_exports
+        start: .None
+        elems: empty_elems
+        elem_entries: 0
+        datas: empty_datas
+        br_tables: empty_br
+    }
+    let seen: u32 = 0
+    let last_rank: u32 = 0
+    let declared_data_count: i64 = -1
+    while d.pos < d.bytes.len() {
+        let sec_at = d.pos
+        let id = d.u8()?
+        let size = d.uleb(32)?
+        if size > d.bytes.len() - d.pos {
+            fail Error { kind: .Truncated, offset: sec_at, message: "section extends past end of module" }
+        }
+        let sec_end = d.pos + size
+        if id == 0 {
+            d.pos = sec_end
+        } else {
+            if id > 12 {
+                fail Error { kind: .Unsupported, offset: sec_at, message: "unknown section id" }
+            }
+            let bit: u32 = 1u32 << id
+            if seen & bit != 0 {
+                fail Error { kind: .Malformed, offset: sec_at, message: "duplicate section" }
+            }
+            seen |= bit
+            let idv: u32 = id.to_u32()
+            let rank: u32 = if idv <= 9 { idv } else if idv == 12 { 10 } else if idv == 10 { 11 } else { 12 }
+            if rank <= last_rank {
+                fail Error { kind: .Malformed, offset: sec_at, message: "section out of order" }
+            }
+            last_rank = rank
+            let saved_limit = d.limit
+            d.limit = sec_end
+            if id == 1 {
+                decode_section_types(mut d, mut m, sec_end)?
+            } else if id == 2 {
+                decode_section_imports(mut d, mut m, sec_end)?
+            } else if id == 3 {
+                decode_section_functions(mut d, mut m, sec_end)?
+            } else if id == 4 {
+                decode_section_tables(mut d, mut m, sec_end)?
+            } else if id == 5 {
+                decode_section_memories(mut d, mut m, sec_end)?
+            } else if id == 6 {
+                decode_section_globals(mut d, mut m, sec_end)?
+            } else if id == 7 {
+                decode_section_exports(mut d, mut m, sec_end)?
+            } else if id == 8 {
+                decode_section_start(mut d, mut m, sec_end)?
+            } else if id == 9 {
+                decode_section_elements(mut d, mut m, sec_end)?
+            } else if id == 10 {
+                decode_section_code(mut d, mut m, sec_end)?
+            } else if id == 11 {
+                decode_section_datas(mut d, mut m, sec_end)?
+            } else {
+                let dc = d.uleb(32)?
+                declared_data_count = dc.to_i64()
+            }
+            if d.pos != sec_end {
+                fail Error { kind: .Malformed, offset: d.pos, message: "section size mismatch" }
+            }
+            d.limit = saved_limit
+        }
+    }
+    if declared_data_count >= 0 {
+        if declared_data_count.to_u64() != m.datas.len() {
+            fail Error { kind: .Malformed, offset: 0, message: "data count section does not match data segments" }
+        }
+    }
+    validate_module(m)?
+    m
+}
+
+priv fn func_type_of(m: Module, fi: u64) -> u64 {
+    if fi < m.num_import_funcs.to_u64() {
+        m.imports[fi].type_idx.to_u64()
+    } else {
+        m.func_type_idx[fi - m.num_import_funcs.to_u64()].to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Instance state and runtime helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Label {
+    priv kind: u8
+    priv target: u64
+    priv base: u64
+    priv arity: u64
+}
+
+@derive(Copy)
+priv struct Frame {
+    priv fi: u32
+    priv pc: u64
+    priv dfi: u64
+    priv nops: u64
+    priv locals_base: u64
+    priv stack_base: u64
+    priv labels_base: u64
+    priv res_count: u64
+}
+
+/// Instantiated, sandboxed module: linear memory, globals, table and host log buffers.
+pub struct Instance {
+    priv module: Module
+    priv mem: Vec<u8>
+    priv pages: u64
+    priv max_pages: u64
+    priv has_memory: bool
+    priv globals: Vec<u64>
+    priv table: Vec<u32>
+    priv logs: str
+    priv notifications: str
+    priv fuel: u64
+    priv stack: Vec<u64>
+    priv locals: Vec<u64>
+    priv labels: Vec<Label>
+    priv frames: Vec<Frame>
+}
+
+@inline
+priv fn to_i32v(v: u64) -> i32 { v.to_u32().to_i32() }
+
+@inline
+priv fn to_u32v(v: u64) -> u32 { v.to_u32() }
+
+@inline
+priv fn to_f32v(v: u64) -> f32 { std.f32.from_bits(v.to_u32()) }
+
+@inline
+priv fn to_f64v(v: u64) -> f64 { std.f64.from_bits(v) }
+
+@inline
+priv fn from_i32v(v: i32) -> u64 { v.to_u32().to_u64() }
+
+@inline
+priv fn from_u32v(v: u32) -> u64 { v.to_u64() }
+
+@inline
+priv fn from_f32v(v: f32) -> u64 { std.f32.to_bits(v).to_u64() }
+
+@inline
+priv fn from_f64v(v: f64) -> u64 { std.f64.to_bits(v) }
+
+@inline
+priv fn b01(c: bool) -> u64 { if c { 1 } else { 0 } }
+
+@inline
+priv fn nz32(v: u64) -> bool { (v & 0xffff_ffffu64) != 0 }
+
+@overflow(wrap)
+priv fn w_add32(a: i32, b: i32) -> i32 { a + b }
+
+@overflow(wrap)
+priv fn w_sub32(a: i32, b: i32) -> i32 { a - b }
+
+@overflow(wrap)
+priv fn w_mul32(a: i32, b: i32) -> i32 { a * b }
+
+@overflow(wrap)
+priv fn w_add64(a: i64, b: i64) -> i64 { a + b }
+
+@overflow(wrap)
+priv fn w_sub64(a: i64, b: i64) -> i64 { a - b }
+
+@overflow(wrap)
+priv fn w_mul64(a: i64, b: i64) -> i64 { a * b }
+
+priv fn div_s32(a: i32, b: i32) -> i32 fails { Trap } {
+    if b == 0 { fail Trap.DivByZero }
+    if a.to_u32() == 0x8000_0000u32 && b == -1 { fail Trap.IntegerOverflow }
+    a / b
+}
+
+priv fn div_u32(a: u32, b: u32) -> u32 fails { Trap } {
+    if b == 0 { fail Trap.DivByZero }
+    a / b
+}
+
+priv fn rem_s32(a: i32, b: i32) -> i32 fails { Trap } {
+    if b == 0 { fail Trap.DivByZero }
+    if b == -1 { return 0 }
+    a % b
+}
+
+priv fn rem_u32(a: u32, b: u32) -> u32 fails { Trap } {
+    if b == 0 { fail Trap.DivByZero }
+    a % b
+}
+
+priv fn div_s64(a: i64, b: i64) -> i64 fails { Trap } {
+    if b == 0 { fail Trap.DivByZero }
+    if a.to_u64() == 0x8000_0000_0000_0000u64 && b == -1 { fail Trap.IntegerOverflow }
+    a / b
+}
+
+priv fn div_u64(a: u64, b: u64) -> u64 fails { Trap } {
+    if b == 0 { fail Trap.DivByZero }
+    a / b
+}
+
+priv fn rem_s64(a: i64, b: i64) -> i64 fails { Trap } {
+    if b == 0 { fail Trap.DivByZero }
+    if b == -1 { return 0 }
+    a % b
+}
+
+priv fn rem_u64(a: u64, b: u64) -> u64 fails { Trap } {
+    if b == 0 { fail Trap.DivByZero }
+    a % b
+}
+
+/// Float-to-integer truncation with WebAssembly trapping semantics for i32 results.
+priv fn trunc_f64_i32(x: f64, signed: bool) -> u64 fails { Trap } {
+    if std.f64.is_nan(x) { fail Trap.InvalidConversion }
+    let t = std.f64.trunc(x)
+    if signed {
+        if t >= 2147483648.0 || t < -2147483648.0 { fail Trap.InvalidConversion }
+        from_i32v(t.to_i32())
+    } else {
+        if t >= 4294967296.0 || t < 0.0 { fail Trap.InvalidConversion }
+        from_u32v(t.to_u32())
+    }
+}
+
+/// Float-to-integer truncation with WebAssembly trapping semantics for i64 results.
+priv fn trunc_f64_i64(x: f64, signed: bool) -> u64 fails { Trap } {
+    if std.f64.is_nan(x) { fail Trap.InvalidConversion }
+    let t = std.f64.trunc(x)
+    if signed {
+        if t >= 9223372036854775808.0 || t < -9223372036854775808.0 { fail Trap.InvalidConversion }
+        t.to_i64().to_u64()
+    } else {
+        if t >= 18446744073709551616.0 || t < 0.0 { fail Trap.InvalidConversion }
+        t.to_u64()
+    }
+}
+
+@inline
+priv fn pop_val(mut inst: Instance) -> u64 fails { Trap } {
+    let n = inst.stack.len()
+    if n == 0 { fail Trap.StackUnderflow }
+    let v = inst.stack[n - 1u64]
+    inst.stack.truncate(n - 1u64)
+    v
+}
+
+/// Charges `amount` units of work against the remaining fuel; traps `Fuel` (leaving zero fuel)
+/// when the budget is too small.
+priv fn charge(mut inst: Instance, amount: u64) -> () fails { Trap } {
+    if amount > 0u64 {
+        if inst.fuel < amount {
+            inst.fuel = 0
+            fail Trap.Fuel
+        }
+        inst.fuel -= amount
+    }
+}
+
+@inline
+priv fn bt_params(bt: i64, types: [FuncType]) -> u64 {
+    if bt < 0 { 0 } else { types[bt.to_u64()].params.len() }
+}
+
+@inline
+priv fn bt_results(bt: i64, types: [FuncType]) -> u64 {
+    if bt == VT_EMPTY { 0 } else if bt < 0 { 1 } else { types[bt.to_u64()].results.len() }
+}
+
+priv fn mem_addr(inst: Instance, addr: u64, offset: u64, width: u64) -> u64 fails { Trap } {
+    if !inst.has_memory { fail Trap.NoMemory }
+    let ea: u64 = (addr & 0xffff_ffffu64) + offset
+    let mlen: u64 = inst.mem.len()
+    if ea > mlen || width > mlen - ea { fail Trap.OutOfBounds }
+    ea
+}
+
+priv fn rd16(inst: Instance, ea: u64) -> u16 {
+    let b0 = inst.mem[ea].to_u16()
+    let b1 = inst.mem[ea + 1u64].to_u16()
+    b0 | (b1 << 8)
+}
+
+priv fn rd32(inst: Instance, ea: u64) -> u32 {
+    let b0 = inst.mem[ea].to_u32()
+    let b1 = inst.mem[ea + 1u64].to_u32()
+    let b2 = inst.mem[ea + 2u64].to_u32()
+    let b3 = inst.mem[ea + 3u64].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn rd64(inst: Instance, ea: u64) -> u64 {
+    let lo = rd32(inst, ea).to_u64()
+    let hi = rd32(inst, ea + 4u64).to_u64()
+    lo | (hi << 32)
+}
+
+priv fn wr8(mut inst: Instance, ea: u64, v: u64) {
+    inst.mem[ea] = v.to_u8()
+}
+
+priv fn wr16(mut inst: Instance, ea: u64, v: u64) {
+    inst.mem[ea] = v.to_u8()
+    inst.mem[ea + 1u64] = (v >> 8).to_u8()
+}
+
+priv fn wr32(mut inst: Instance, ea: u64, v: u64) {
+    inst.mem[ea] = v.to_u8()
+    inst.mem[ea + 1u64] = (v >> 8).to_u8()
+    inst.mem[ea + 2u64] = (v >> 16).to_u8()
+    inst.mem[ea + 3u64] = (v >> 24).to_u8()
+}
+
+priv fn wr64(mut inst: Instance, ea: u64, v: u64) {
+    let lo = v & 0xffff_ffffu64
+    let hi = v >> 32
+    wr32(mut inst, ea, lo)
+    wr32(mut inst, ea + 4u64, hi)
+}
+
+/// Calls a host import (`1` = log, `2` = notify) by popping `(ptr, len)` from the stack.
+/// Reads are clamped to the current memory size, charged per byte against fuel, decoded as lossy
+/// UTF-8, and capped at [[MAX_LOG_BYTES]] per buffer (output past the cap is dropped).
+priv fn host_exec(mut inst: Instance, kind: u8) -> () fails { Trap } {
+    if kind != 1 && kind != 2 { fail Trap.BadFunction }
+    let len_v = pop_val(mut inst)?
+    let ptr_v = pop_val(mut inst)?
+    let ptr: u64 = ptr_v & 0xffff_ffffu64
+    let want: u64 = len_v & 0xffff_ffffu64
+    let mlen: u64 = inst.mem.len()
+    let start: u64 = if ptr < mlen { ptr } else { mlen }
+    let avail: u64 = mlen - start
+    let n: u64 = if want < avail { want } else { avail }
+    charge(mut inst, n + 1u64)?
+    let cur: u64 = if kind == 1 { inst.logs.len() } else { inst.notifications.len() }
+    if cur >= MAX_LOG_BYTES { return }
+    let remaining: u64 = MAX_LOG_BYTES - cur
+    let take: u64 = if n < remaining { n } else { remaining }
+    if take == 0u64 { return }
+    let text = std.text.from_utf8_lossy(inst.mem[start..start + take])
+    if text.len() <= remaining {
+        if kind == 1 {
+            inst.logs.push(text)
+        } else {
+            inst.notifications.push(text)
+        }
+    } else {
+        let cut: u64 = std.text.floor_char_boundary(text, remaining)
+        if cut > 0u64 {
+            if kind == 1 {
+                inst.logs.push(text[0..cut])
+            } else {
+                inst.notifications.push(text[0..cut])
+            }
+        }
+    }
+}
+
+/// Resolves `call_indirect`: pops the table index, checks the entry and its signature.
+priv fn resolve_indirect(mut inst: Instance, type_idx: u64) -> u64 fails { Trap } {
+    let tlen = inst.table.len()
+    if tlen == 0 { fail Trap.BadIndirectCall }
+    let raw_idx = pop_val(mut inst)?
+    let idx: u64 = raw_idx & 0xffff_ffffu64
+    if idx >= tlen { fail Trap.BadIndirectCall }
+    let fi: u64 = inst.table[idx].to_u64()
+    let total: u64 = inst.module.num_import_funcs.to_u64() + inst.module.funcs.len()
+    if fi >= total { fail Trap.BadIndirectCall }
+    let actual: u64 = func_type_of(inst.module, fi)
+    let types = inst.module.types.view_of()
+    let same: bool = if actual == type_idx {
+        true
+    } else {
+        let pa = types[type_idx].params
+        let pb = types[actual].params
+        let ra = types[type_idx].results
+        let rb = types[actual].results
+        let ok_len = pa.len() == pb.len() && ra.len() == rb.len()
+        let ok: bool = ok_len
+        if ok {
+            charge(mut inst, pa.len() + ra.len())?
+            for i in 0..pa.len() {
+                if pa[i] != pb[i] { ok = false }
+            }
+            for i in 0..ra.len() {
+                if ra[i] != rb[i] { ok = false }
+            }
+        }
+        ok
+    }
+    if !same { fail Trap.TypeMismatch }
+    fi
+}
+
+/// Unwinds to the label at `depth`, keeping its `arity` top values on the operand stack.
+/// Returns the next program counter.
+priv fn do_branch(mut inst: Instance, depth: u64) -> u64 fails { Trap } {
+    let n = inst.labels.len()
+    if depth >= n { fail Trap.Undefined }
+    let li = n - 1u64 - depth
+    let lbl = inst.labels[li]
+    let arity = lbl.arity
+    let base = lbl.base
+    let slen = inst.stack.len()
+    if slen < base || slen - base < arity { fail Trap.StackUnderflow }
+    charge(mut inst, arity)?
+    if arity > 0 {
+        let src = slen - arity
+        for i in 0..arity {
+            let v = inst.stack[src + i]
+            inst.stack[base + i] = v
+        }
+    }
+    inst.stack.truncate(base + arity)
+    if lbl.kind == 1 {
+        inst.labels.truncate(li + 1u64)
+        lbl.target
+    } else {
+        inst.labels.truncate(li)
+        lbl.target + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interpreter loop
+// ---------------------------------------------------------------------------
+
+/// Runs function `fi` with `args` (already in raw value ABI form); caller must have reset fuel
+/// and cleared the runtime stacks.
+priv fn invoke(mut inst: Instance, fi: u32, args: [u64]) -> u64 fails { Trap } {
+    let n_imports: u64 = inst.module.num_import_funcs.to_u64()
+    let total: u64 = n_imports + inst.module.funcs.len()
+    let entry: u64 = fi.to_u64()
+    if entry >= total { fail Trap.BadFunction }
+    if entry < n_imports {
+        let hk = inst.module.imports[entry].host_kind
+        if hk == 0 { fail Trap.BadFunction }
+        if args.len() != 2u64 { fail Trap.TypeMismatch }
+        inst.stack.push(args[0] & 0xffff_ffffu64)
+        inst.stack.push(args[1] & 0xffff_ffffu64)
+        host_exec(mut inst, hk)?
+        return 0
+    }
+    let dfi0: u64 = entry - n_imports
+    let tidx0: u64 = func_type_of(inst.module, entry)
+    let np0: u64 = inst.module.types[tidx0].params.len()
+    let nr0: u64 = inst.module.types[tidx0].results.len()
+    if args.len() != np0 { fail Trap.TypeMismatch }
+    let nloc0: u64 = inst.module.funcs[dfi0].local_count.to_u64()
+    if nloc0 > MAX_ACTIVE_LOCALS { fail Trap.CallStack }
+    charge(mut inst, nloc0)?
+    for i in 0..np0 {
+        let pt: u8 = inst.module.types[tidx0].params[i]
+        let v: u64 = args[i]
+        if pt == VT_I32 || pt == VT_F32 {
+            inst.locals.push(v & 0xffff_ffffu64)
+        } else {
+            inst.locals.push(v)
+        }
+    }
+    for _ in np0..nloc0 { inst.locals.push(0) }
+    let nops0: u64 = inst.module.funcs[dfi0].ops.len()
+    if nops0 == 0 { fail Trap.BadFunction }
+    if inst.labels.len() >= MAX_LABEL_STACK { fail Trap.CallStack }
+
+    let mut_fi: u32 = entry.to_u32()
+    let mut_dfi: u64 = dfi0
+    let mut_nops: u64 = nops0
+    let mut_pc: u64 = 0
+    let mut_lbase: u64 = 0
+    let mut_sbase: u64 = 0
+    let mut_labbase: u64 = 0
+    let mut_nres: u64 = nr0
+    inst.labels.push(Label { kind: 0, target: nops0 - 1u64, base: 0, arity: nr0 })
+
+    let running: bool = true
+    while running {
+        if inst.stack.len() >= MAX_VALUE_STACK || inst.labels.len() > MAX_LABEL_STACK
+            || inst.locals.len() > MAX_ACTIVE_LOCALS || inst.frames.len() >= MAX_CALL_DEPTH {
+            fail Trap.CallStack
+        }
+        if mut_pc >= mut_nops {
+            // Return from the current function activation.
+            if inst.stack.len() < mut_sbase || inst.stack.len() - mut_sbase < mut_nres {
+                fail Trap.StackUnderflow
+            }
+            charge(mut inst, mut_nres)?
+            if mut_nres > 0 {
+                let src = inst.stack.len() - mut_nres
+                for i in 0..mut_nres {
+                    let v = inst.stack[src + i]
+                    inst.stack[mut_sbase + i] = v
+                }
+            }
+            inst.stack.truncate(mut_sbase + mut_nres)
+            inst.locals.truncate(mut_lbase)
+            inst.labels.truncate(mut_labbase)
+            if inst.frames.len() == 0 {
+                if mut_nres > 0 { return inst.stack[mut_sbase] }
+                return 0
+            }
+            let frm = inst.frames[inst.frames.len() - 1u64]
+            inst.frames.truncate(inst.frames.len() - 1u64)
+            mut_fi = frm.fi
+            mut_pc = frm.pc
+            mut_dfi = frm.dfi
+            mut_nops = frm.nops
+            mut_lbase = frm.locals_base
+            mut_sbase = frm.stack_base
+            mut_labbase = frm.labels_base
+            mut_nres = frm.res_count
+        } else {
+            if inst.fuel == 0 { fail Trap.Fuel }
+            inst.fuel -= 1
+            let op = inst.module.funcs[mut_dfi].ops[mut_pc]
+            mut_pc += 1
+            let mut_callee: i64 = -1
+            if op.code == 0x10 {
+                mut_callee = op.a
+            } else if op.code == 0x11 {
+                mut_callee = resolve_indirect(mut inst, op.a.to_u64())?.to_i64()
+            } else {
+                match op.code {
+                    0x00 => { fail Trap.Unreachable }
+                    0x01 => {}
+                    0x02 => {
+                        let np = bt_params(op.c, inst.module.types.view_of())
+                        let nres = bt_results(op.c, inst.module.types.view_of())
+                        let slen = inst.stack.len()
+                        if slen < np { fail Trap.StackUnderflow }
+                        if inst.labels.len() >= MAX_LABEL_STACK { fail Trap.CallStack }
+                        inst.labels.push(Label { kind: 0, target: op.b.to_u64(), base: slen - np, arity: nres })
+                    }
+                    0x03 => {
+                        let np = bt_params(op.c, inst.module.types.view_of())
+                        let slen = inst.stack.len()
+                        if slen < np { fail Trap.StackUnderflow }
+                        if inst.labels.len() >= MAX_LABEL_STACK { fail Trap.CallStack }
+                        inst.labels.push(Label { kind: 1, target: mut_pc, base: slen - np, arity: np })
+                    }
+                    0x04 => {
+                        let cv = pop_val(mut inst)?
+                        let np = bt_params(op.c, inst.module.types.view_of())
+                        let nres = bt_results(op.c, inst.module.types.view_of())
+                        let slen = inst.stack.len()
+                        if slen < np { fail Trap.StackUnderflow }
+                        if inst.labels.len() >= MAX_LABEL_STACK { fail Trap.CallStack }
+                        inst.labels.push(Label { kind: 2, target: op.b.to_u64(), base: slen - np, arity: nres })
+                        if !nz32(cv) {
+                            if op.a >= 0 {
+                                mut_pc = op.a.to_u64() + 1u64
+                            } else {
+                                mut_pc = op.b.to_u64()
+                            }
+                        }
+                    }
+                    0x05 => { mut_pc = op.a.to_u64() }
+                    0x0b => {
+                        if inst.labels.len() == 0 { fail Trap.StackUnderflow }
+                        inst.labels.truncate(inst.labels.len() - 1u64)
+                    }
+                    0x0c => { mut_pc = do_branch(mut inst, op.a.to_u64())? }
+                    0x0d => {
+                        let cv = pop_val(mut inst)?
+                        if nz32(cv) { mut_pc = do_branch(mut inst, op.a.to_u64())? }
+                    }
+                    0x0e => {
+                        let raw_idx = pop_val(mut inst)?
+                        let idx: u64 = raw_idx & 0xffff_ffffu64
+                        let count: u64 = op.b.to_u64()
+                        let depth: u64 = if idx < count {
+                            let off: u64 = op.a.to_u64()
+                            inst.module.br_tables[off + idx].to_u64()
+                        } else {
+                            op.c.to_u64()
+                        }
+                        mut_pc = do_branch(mut inst, depth)?
+                    }
+                    0x0f => {
+                        if inst.labels.len() <= mut_labbase { fail Trap.StackUnderflow }
+                        let d: u64 = (inst.labels.len() - 1u64) - mut_labbase
+                        mut_pc = do_branch(mut inst, d)?
+                    }
+                    0x1a => { let _ = pop_val(mut inst)? }
+                    0x1b => {
+                        let cv = pop_val(mut inst)?
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        if nz32(cv) { inst.stack.push(av) } else { inst.stack.push(bv) }
+                    }
+                    0x20 => {
+                        let idx = op.a.to_u64()
+                        let pos = mut_lbase + idx
+                        if pos >= inst.locals.len() { fail Trap.Undefined }
+                        inst.stack.push(inst.locals[pos])
+                    }
+                    0x21 => {
+                        let v = pop_val(mut inst)?
+                        let pos = mut_lbase + op.a.to_u64()
+                        if pos >= inst.locals.len() { fail Trap.Undefined }
+                        inst.locals[pos] = v
+                    }
+                    0x22 => {
+                        let v = pop_val(mut inst)?
+                        let pos = mut_lbase + op.a.to_u64()
+                        if pos >= inst.locals.len() { fail Trap.Undefined }
+                        inst.locals[pos] = v
+                        inst.stack.push(v)
+                    }
+                    0x23 => {
+                        let idx = op.a.to_u64()
+                        if idx >= inst.globals.len() { fail Trap.Undefined }
+                        inst.stack.push(inst.globals[idx])
+                    }
+                    0x24 => {
+                        let v = pop_val(mut inst)?
+                        let idx = op.a.to_u64()
+                        if idx >= inst.globals.len() { fail Trap.Undefined }
+                        if !inst.module.globals[idx].mutable { fail Trap.TypeMismatch }
+                        inst.globals[idx] = v
+                    }
+                    // ---- loads ----
+                    0x28 => {
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 4u64)?
+                        let v = rd32(inst, ea).to_u64()
+                        inst.stack.push(v)
+                    }
+                    0x29 => {
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 8u64)?
+                        let v = rd64(inst, ea)
+                        inst.stack.push(v)
+                    }
+                    0x2a => {
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 4u64)?
+                        let v = rd32(inst, ea).to_u64()
+                        inst.stack.push(v)
+                    }
+                    0x2b => {
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 8u64)?
+                        let v = rd64(inst, ea)
+                        inst.stack.push(v)
+                    }
+                    0x2c => {
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 1u64)?
+                        let b = inst.mem[ea]
+                        inst.stack.push(from_i32v(b.to_i8().to_i32()))
+                    }
+                    0x2d => {
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 1u64)?
+                        let b = inst.mem[ea]
+                        inst.stack.push(b.to_u64())
+                    }
+                    0x2e => {
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 2u64)?
+                        let h = rd16(inst, ea)
+                        inst.stack.push(from_i32v(h.to_i16().to_i32()))
+                    }
+                    0x2f => {
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 2u64)?
+                        let h = rd16(inst, ea)
+                        inst.stack.push(h.to_u64())
+                    }
+                    0x30 => {
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 1u64)?
+                        let b = inst.mem[ea]
+                        inst.stack.push(b.to_i8().to_i64().to_u64())
+                    }
+                    0x31 => {
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 1u64)?
+                        let b = inst.mem[ea]
+                        inst.stack.push(b.to_u64())
+                    }
+                    0x32 => {
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 2u64)?
+                        let h = rd16(inst, ea)
+                        inst.stack.push(h.to_i16().to_i64().to_u64())
+                    }
+                    0x33 => {
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 2u64)?
+                        let h = rd16(inst, ea)
+                        inst.stack.push(h.to_u64())
+                    }
+                    0x34 => {
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 4u64)?
+                        let w = rd32(inst, ea)
+                        inst.stack.push(w.to_i32().to_i64().to_u64())
+                    }
+                    0x35 => {
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 4u64)?
+                        let w = rd32(inst, ea)
+                        inst.stack.push(w.to_u64())
+                    }
+                    // ---- stores ----
+                    0x36 => {
+                        let v = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 4u64)?
+                        wr32(mut inst, ea, v)
+                    }
+                    0x37 => {
+                        let v = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 8u64)?
+                        wr64(mut inst, ea, v)
+                    }
+                    0x38 => {
+                        let v = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 4u64)?
+                        wr32(mut inst, ea, v)
+                    }
+                    0x39 => {
+                        let v = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 8u64)?
+                        wr64(mut inst, ea, v)
+                    }
+                    0x3a => {
+                        let v = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 1u64)?
+                        wr8(mut inst, ea, v)
+                    }
+                    0x3b => {
+                        let v = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 2u64)?
+                        wr16(mut inst, ea, v)
+                    }
+                    0x3c => {
+                        let v = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 1u64)?
+                        wr8(mut inst, ea, v)
+                    }
+                    0x3d => {
+                        let v = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 2u64)?
+                        wr16(mut inst, ea, v)
+                    }
+                    0x3e => {
+                        let v = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let ea = mem_addr(inst, av, op.a.to_u64(), 4u64)?
+                        wr32(mut inst, ea, v)
+                    }
+                    0x3f => {
+                        if !inst.has_memory { fail Trap.NoMemory }
+                        let p = inst.pages
+                        inst.stack.push(p)
+                    }
+                    0x40 => {
+                        let dv = pop_val(mut inst)?
+                        if !inst.has_memory { fail Trap.NoMemory }
+                        let delta: u64 = dv & 0xffff_ffffu64
+                        let can_grow: bool = inst.pages <= inst.max_pages && delta <= inst.max_pages - inst.pages
+                        if !can_grow {
+                            inst.stack.push(0xffff_ffffu64)
+                        } else {
+                            charge(mut inst, delta)?
+                            let old = inst.pages
+                            inst.pages = old + delta
+                            let new_len: u64 = inst.pages * PAGE_SIZE
+                            inst.mem.resize_u8(new_len, 0)
+                            inst.stack.push(old)
+                        }
+                    }
+                    // ---- constants ----
+                    0x41 => { let v = op.a.to_u64(); inst.stack.push(v) }
+                    0x42 => { let v = op.a.to_u64(); inst.stack.push(v) }
+                    0x43 => { let v = op.a.to_u64(); inst.stack.push(v) }
+                    0x44 => { let v = op.a.to_u64(); inst.stack.push(v) }
+                    // ---- i32 comparisons ----
+                    0x45 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01((av & 0xffff_ffffu64) == 0))
+                    }
+                    0x46 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(to_u32v(av) == to_u32v(bv)))
+                    }
+                    0x47 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(to_u32v(av) != to_u32v(bv)))
+                    }
+                    0x48 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(to_i32v(av) < to_i32v(bv)))
+                    }
+                    0x49 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(to_u32v(av) < to_u32v(bv)))
+                    }
+                    0x4a => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(to_i32v(av) > to_i32v(bv)))
+                    }
+                    0x4b => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(to_u32v(av) > to_u32v(bv)))
+                    }
+                    0x4c => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(to_i32v(av) <= to_i32v(bv)))
+                    }
+                    0x4d => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(to_u32v(av) <= to_u32v(bv)))
+                    }
+                    0x4e => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(to_i32v(av) >= to_i32v(bv)))
+                    }
+                    0x4f => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(to_u32v(av) >= to_u32v(bv)))
+                    }
+                    // ---- i64 comparisons ----
+                    0x50 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(av == 0))
+                    }
+                    0x51 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(av == bv))
+                    }
+                    0x52 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(av != bv))
+                    }
+                    0x53 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(av.to_i64() < bv.to_i64()))
+                    }
+                    0x54 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(av < bv))
+                    }
+                    0x55 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(av.to_i64() > bv.to_i64()))
+                    }
+                    0x56 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(av > bv))
+                    }
+                    0x57 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(av.to_i64() <= bv.to_i64()))
+                    }
+                    0x58 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(av <= bv))
+                    }
+                    0x59 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(av.to_i64() >= bv.to_i64()))
+                    }
+                    0x5a => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(b01(av >= bv))
+                    }
+                    // ---- f32 comparisons ----
+                    0x5b => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f32v(av)
+                        let y = to_f32v(bv)
+                        inst.stack.push(b01(x == y))
+                    }
+                    0x5c => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f32v(av)
+                        let y = to_f32v(bv)
+                        inst.stack.push(b01(x != y))
+                    }
+                    0x5d => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f32v(av)
+                        let y = to_f32v(bv)
+                        inst.stack.push(b01(x < y))
+                    }
+                    0x5e => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f32v(av)
+                        let y = to_f32v(bv)
+                        inst.stack.push(b01(x > y))
+                    }
+                    0x5f => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f32v(av)
+                        let y = to_f32v(bv)
+                        inst.stack.push(b01(x <= y))
+                    }
+                    0x60 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f32v(av)
+                        let y = to_f32v(bv)
+                        inst.stack.push(b01(x >= y))
+                    }
+                    // ---- f64 comparisons ----
+                    0x61 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f64v(av)
+                        let y = to_f64v(bv)
+                        inst.stack.push(b01(x == y))
+                    }
+                    0x62 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f64v(av)
+                        let y = to_f64v(bv)
+                        inst.stack.push(b01(x != y))
+                    }
+                    0x63 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f64v(av)
+                        let y = to_f64v(bv)
+                        inst.stack.push(b01(x < y))
+                    }
+                    0x64 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f64v(av)
+                        let y = to_f64v(bv)
+                        inst.stack.push(b01(x > y))
+                    }
+                    0x65 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f64v(av)
+                        let y = to_f64v(bv)
+                        inst.stack.push(b01(x <= y))
+                    }
+                    0x66 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f64v(av)
+                        let y = to_f64v(bv)
+                        inst.stack.push(b01(x >= y))
+                    }
+                    // ---- i32 arithmetic ----
+                    0x67 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(std.u32.leading_zeros(to_u32v(av)).to_u64())
+                    }
+                    0x68 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(std.u32.trailing_zeros(to_u32v(av)).to_u64())
+                    }
+                    0x69 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(std.u32.popcount(to_u32v(av)).to_u64())
+                    }
+                    0x6a => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_i32v(w_add32(to_i32v(av), to_i32v(bv))))
+                    }
+                    0x6b => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_i32v(w_sub32(to_i32v(av), to_i32v(bv))))
+                    }
+                    0x6c => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_i32v(w_mul32(to_i32v(av), to_i32v(bv))))
+                    }
+                    0x6d => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_i32v(div_s32(to_i32v(av), to_i32v(bv))?))
+                    }
+                    0x6e => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_u32v(div_u32(to_u32v(av), to_u32v(bv))?))
+                    }
+                    0x6f => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_i32v(rem_s32(to_i32v(av), to_i32v(bv))?))
+                    }
+                    0x70 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_u32v(rem_u32(to_u32v(av), to_u32v(bv))?))
+                    }
+                    0x71 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push((av & bv) & 0xffff_ffffu64)
+                    }
+                    0x72 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push((av | bv) & 0xffff_ffffu64)
+                    }
+                    0x73 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push((av ^ bv) & 0xffff_ffffu64)
+                    }
+                    0x74 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_u32v(to_u32v(av) << (to_u32v(bv) & 31u32)))
+                    }
+                    0x75 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_i32v(to_i32v(av) >> (to_u32v(bv) & 31u32).to_i32()))
+                    }
+                    0x76 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_u32v(to_u32v(av) >> (to_u32v(bv) & 31u32)))
+                    }
+                    0x77 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_u32v(std.u32.rotate_left(to_u32v(av), to_u32v(bv))))
+                    }
+                    0x78 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_u32v(std.u32.rotate_right(to_u32v(av), to_u32v(bv))))
+                    }
+                    // ---- i64 arithmetic ----
+                    0x79 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(std.u64.leading_zeros(av))
+                    }
+                    0x7a => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(std.u64.trailing_zeros(av))
+                    }
+                    0x7b => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(std.u64.popcount(av))
+                    }
+                    0x7c => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(w_add64(av.to_i64(), bv.to_i64()).to_u64())
+                    }
+                    0x7d => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(w_sub64(av.to_i64(), bv.to_i64()).to_u64())
+                    }
+                    0x7e => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(w_mul64(av.to_i64(), bv.to_i64()).to_u64())
+                    }
+                    0x7f => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(div_s64(av.to_i64(), bv.to_i64())?.to_u64())
+                    }
+                    0x80 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(div_u64(av, bv)?)
+                    }
+                    0x81 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(rem_s64(av.to_i64(), bv.to_i64())?.to_u64())
+                    }
+                    0x82 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(rem_u64(av, bv)?)
+                    }
+                    0x83 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av & bv)
+                    }
+                    0x84 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av | bv)
+                    }
+                    0x85 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av ^ bv)
+                    }
+                    0x86 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av << (bv & 63u64))
+                    }
+                    0x87 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push((av.to_i64() >> (bv & 63u64).to_i64()).to_u64())
+                    }
+                    0x88 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av >> (bv & 63u64))
+                    }
+                    0x89 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(std.u64.rotate_left(av, bv))
+                    }
+                    0x8a => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(std.u64.rotate_right(av, bv))
+                    }
+                    // ---- f32 arithmetic ----
+                    0x8b => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av & 0x7fff_ffffu64)
+                    }
+                    0x8c => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push((av ^ 0x8000_0000u64) & 0xffff_ffffu64)
+                    }
+                    0x8d => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f32v(std.f32.ceil(to_f32v(av))))
+                    }
+                    0x8e => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f32v(std.f32.floor(to_f32v(av))))
+                    }
+                    0x8f => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f32v(std.f32.trunc(to_f32v(av))))
+                    }
+                    0x90 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f32v(std.f32.round_ties_even(to_f32v(av))))
+                    }
+                    0x91 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f32v(std.f32.sqrt(to_f32v(av))))
+                    }
+                    0x92 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f32v(av)
+                        let y = to_f32v(bv)
+                        inst.stack.push(from_f32v(x + y))
+                    }
+                    0x93 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f32v(av)
+                        let y = to_f32v(bv)
+                        inst.stack.push(from_f32v(x - y))
+                    }
+                    0x94 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f32v(av)
+                        let y = to_f32v(bv)
+                        inst.stack.push(from_f32v(x * y))
+                    }
+                    0x95 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f32v(av)
+                        let y = to_f32v(bv)
+                        inst.stack.push(from_f32v(x / y))
+                    }
+                    0x96 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f32v(av)
+                        let y = to_f32v(bv)
+                        inst.stack.push(from_f32v(std.f32.minimum(x, y)))
+                    }
+                    0x97 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f32v(av)
+                        let y = to_f32v(bv)
+                        inst.stack.push(from_f32v(std.f32.maximum(x, y)))
+                    }
+                    0x98 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f32v(av)
+                        let y = to_f32v(bv)
+                        inst.stack.push(from_f32v(std.f32.copysign(x, y)))
+                    }
+                    // ---- f64 arithmetic ----
+                    0x99 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av & 0x7fff_ffff_ffff_ffffu64)
+                    }
+                    0x9a => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av ^ 0x8000_0000_0000_0000u64)
+                    }
+                    0x9b => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f64v(std.f64.ceil(to_f64v(av))))
+                    }
+                    0x9c => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f64v(std.f64.floor(to_f64v(av))))
+                    }
+                    0x9d => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f64v(std.f64.trunc(to_f64v(av))))
+                    }
+                    0x9e => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f64v(std.f64.round_ties_even(to_f64v(av))))
+                    }
+                    0x9f => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f64v(std.f64.sqrt(to_f64v(av))))
+                    }
+                    0xa0 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f64v(av)
+                        let y = to_f64v(bv)
+                        inst.stack.push(from_f64v(x + y))
+                    }
+                    0xa1 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f64v(av)
+                        let y = to_f64v(bv)
+                        inst.stack.push(from_f64v(x - y))
+                    }
+                    0xa2 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f64v(av)
+                        let y = to_f64v(bv)
+                        inst.stack.push(from_f64v(x * y))
+                    }
+                    0xa3 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f64v(av)
+                        let y = to_f64v(bv)
+                        inst.stack.push(from_f64v(x / y))
+                    }
+                    0xa4 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f64v(av)
+                        let y = to_f64v(bv)
+                        inst.stack.push(from_f64v(std.f64.minimum(x, y)))
+                    }
+                    0xa5 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f64v(av)
+                        let y = to_f64v(bv)
+                        inst.stack.push(from_f64v(std.f64.maximum(x, y)))
+                    }
+                    0xa6 => {
+                        let bv = pop_val(mut inst)?
+                        let av = pop_val(mut inst)?
+                        let x = to_f64v(av)
+                        let y = to_f64v(bv)
+                        inst.stack.push(from_f64v(std.f64.copysign(x, y)))
+                    }
+                    // ---- conversions ----
+                    0xa7 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av & 0xffff_ffffu64)
+                    }
+                    0xa8 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(trunc_f64_i32(to_f32v(av).to_f64(), true)?)
+                    }
+                    0xa9 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(trunc_f64_i32(to_f32v(av).to_f64(), false)?)
+                    }
+                    0xaa => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(trunc_f64_i32(to_f64v(av), true)?)
+                    }
+                    0xab => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(trunc_f64_i32(to_f64v(av), false)?)
+                    }
+                    0xac => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(to_i32v(av).to_i64().to_u64())
+                    }
+                    0xad => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av & 0xffff_ffffu64)
+                    }
+                    0xae => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(trunc_f64_i64(to_f32v(av).to_f64(), true)?)
+                    }
+                    0xaf => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(trunc_f64_i64(to_f32v(av).to_f64(), false)?)
+                    }
+                    0xb0 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(trunc_f64_i64(to_f64v(av), true)?)
+                    }
+                    0xb1 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(trunc_f64_i64(to_f64v(av), false)?)
+                    }
+                    0xb2 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f32v(to_i32v(av).to_f32()))
+                    }
+                    0xb3 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f32v(to_u32v(av).to_f32()))
+                    }
+                    0xb4 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f32v(av.to_i64().to_f32()))
+                    }
+                    0xb5 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f32v(av.to_f32()))
+                    }
+                    0xb6 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f32v(to_f64v(av).to_f32()))
+                    }
+                    0xb7 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f64v(to_i32v(av).to_f64()))
+                    }
+                    0xb8 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f64v(to_u32v(av).to_f64()))
+                    }
+                    0xb9 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f64v(av.to_i64().to_f64()))
+                    }
+                    0xba => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f64v(av.to_f64()))
+                    }
+                    0xbb => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_f64v(to_f32v(av).to_f64()))
+                    }
+                    0xbc => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av & 0xffff_ffffu64)
+                    }
+                    0xbd => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av)
+                    }
+                    0xbe => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av & 0xffff_ffffu64)
+                    }
+                    0xbf => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av)
+                    }
+                    0xc0 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_i32v(av.to_u8().to_i8().to_i32()))
+                    }
+                    0xc1 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_i32v(av.to_u16().to_i16().to_i32()))
+                    }
+                    0xc2 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av.to_u8().to_i8().to_i64().to_u64())
+                    }
+                    0xc3 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av.to_u16().to_i16().to_i64().to_u64())
+                    }
+                    0xc4 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(av.to_u32().to_i32().to_i64().to_u64())
+                    }
+                    // ---- saturating truncations (0xFC 0..7) ----
+                    0x0100 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_i32v(to_f32v(av).to_i32()))
+                    }
+                    0x0101 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_u32v(to_f32v(av).to_u32()))
+                    }
+                    0x0102 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_i32v(to_f64v(av).to_i32()))
+                    }
+                    0x0103 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(from_u32v(to_f64v(av).to_u32()))
+                    }
+                    0x0104 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(to_f32v(av).to_i64().to_u64())
+                    }
+                    0x0105 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(to_f32v(av).to_u64())
+                    }
+                    0x0106 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(to_f64v(av).to_i64().to_u64())
+                    }
+                    0x0107 => {
+                        let av = pop_val(mut inst)?
+                        inst.stack.push(to_f64v(av).to_u64())
+                    }
+                    // ---- bulk memory (0xFC 10, 11) ----
+                    0x010a => {
+                        let n = pop_val(mut inst)? & 0xffff_ffffu64
+                        let s = pop_val(mut inst)? & 0xffff_ffffu64
+                        let d = pop_val(mut inst)? & 0xffff_ffffu64
+                        if !inst.has_memory { fail Trap.NoMemory }
+                        let mlen = inst.mem.len()
+                        if d > mlen || n > mlen - d || s > mlen || n > mlen - s {
+                            fail Trap.OutOfBounds
+                        }
+                        charge(mut inst, n)?
+                        if d < s {
+                            for i in 0..n {
+                                let v = inst.mem[s + i]
+                                inst.mem[d + i] = v
+                            }
+                        } else if d > s {
+                            let i: u64 = n
+                            while i > 0 {
+                                i -= 1
+                                let v = inst.mem[s + i]
+                                inst.mem[d + i] = v
+                            }
+                        }
+                    }
+                    0x010b => {
+                        let n = pop_val(mut inst)? & 0xffff_ffffu64
+                        let val = pop_val(mut inst)?
+                        let d = pop_val(mut inst)? & 0xffff_ffffu64
+                        if !inst.has_memory { fail Trap.NoMemory }
+                        let mlen = inst.mem.len()
+                        if d > mlen || n > mlen - d { fail Trap.OutOfBounds }
+                        charge(mut inst, n)?
+                        let byte: u8 = val.to_u8()
+                        for i in 0..n { inst.mem[d + i] = byte }
+                    }
+                    _ => { fail Trap.Unsupported }
+                }
+            }
+            if mut_callee >= 0 {
+                let callee: u64 = mut_callee.to_u64()
+                if callee >= total { fail Trap.BadFunction }
+                if callee < n_imports {
+                    let hk = inst.module.imports[callee].host_kind
+                    host_exec(mut inst, hk)?
+                } else {
+                    if inst.frames.len() + 1u64 >= MAX_CALL_DEPTH { fail Trap.CallStack }
+                    let cdfi: u64 = callee - n_imports
+                    let ctidx: u64 = func_type_of(inst.module, callee)
+                    let cnp: u64 = inst.module.types[ctidx].params.len()
+                    let cnr: u64 = inst.module.types[ctidx].results.len()
+                    let slen = inst.stack.len()
+                    if slen < cnp { fail Trap.StackUnderflow }
+                    let cnops: u64 = inst.module.funcs[cdfi].ops.len()
+                    if cnops == 0 { fail Trap.BadFunction }
+                    let cnloc: u64 = inst.module.funcs[cdfi].local_count.to_u64()
+                    if inst.locals.len() + cnloc > MAX_ACTIVE_LOCALS { fail Trap.CallStack }
+                    if inst.labels.len() >= MAX_LABEL_STACK { fail Trap.CallStack }
+                    charge(mut inst, cnloc)?
+                    inst.frames.push(Frame {
+                        fi: mut_fi
+                        pc: mut_pc
+                        dfi: mut_dfi
+                        nops: mut_nops
+                        locals_base: mut_lbase
+                        stack_base: mut_sbase
+                        labels_base: mut_labbase
+                        res_count: mut_nres
+                    })
+                    let new_lbase: u64 = inst.locals.len()
+                    let astart: u64 = slen - cnp
+                    for i in 0..cnp {
+                        let pt: u8 = inst.module.types[ctidx].params[i]
+                        let v: u64 = inst.stack[astart + i]
+                        if pt == VT_I32 || pt == VT_F32 {
+                            inst.locals.push(v & 0xffff_ffffu64)
+                        } else {
+                            inst.locals.push(v)
+                        }
+                    }
+                    inst.stack.truncate(astart)
+                    for _ in cnp..cnloc { inst.locals.push(0) }
+                    mut_fi = callee.to_u32()
+                    mut_dfi = cdfi
+                    mut_nops = cnops
+                    mut_pc = 0
+                    mut_lbase = new_lbase
+                    mut_sbase = astart
+                    mut_labbase = inst.labels.len()
+                    mut_nres = cnr
+                    inst.labels.push(Label { kind: 0, target: cnops - 1u64, base: astart, arity: cnr })
+                }
+            }
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Public Instance API
+// ---------------------------------------------------------------------------
+
+/// Calls the exported function `name` with raw `args` (value ABI) under a fresh fuel budget.
+/// Returns `Some(raw_result_bits)`; void functions return `Some(0)`. Missing exports fail
+/// `Trap.Undefined`, argument-count or export-kind mismatches fail `Trap.TypeMismatch`.
+pub fn Instance.call(mut inst: Instance, name: str, args: [u64]) -> Option<u64> fails { Trap } {
+    let n = inst.module.exports.len()
+    let found: i64 = -1
+    for i in 0..n {
+        if inst.module.exports[i].name == name {
+            found = i.to_i64()
+            break
+        }
+    }
+    if found < 0 { fail Trap.Undefined }
+    let ex = found.to_u64()
+    if inst.module.exports[ex].kind != 0 { fail Trap.TypeMismatch }
+    let fi: u64 = inst.module.exports[ex].index.to_u64()
+    let total: u64 = inst.module.num_import_funcs.to_u64() + inst.module.funcs.len()
+    if fi >= total { fail Trap.Undefined }
+    let tidx: u64 = func_type_of(inst.module, fi)
+    let np: u64 = inst.module.types[tidx].params.len()
+    if args.len() != np { fail Trap.TypeMismatch }
+    inst.fuel = FUEL_PER_CALL
+    inst.stack.clear()
+    inst.locals.clear()
+    inst.labels.clear()
+    inst.frames.clear()
+    let out = invoke(mut inst, fi.to_u32(), args)?
+    .Some(out)
+}
+
+/// Current linear memory size in bytes (0 when the module has no memory).
+pub fn Instance.memory_len(inst: Instance) -> u64 { inst.mem.len() }
+
+/// Whether the instance owns linear memory.
+pub fn Instance.has_memory(inst: Instance) -> bool { inst.has_memory }
+
+/// Writes `bytes` at `offset`; returns false (writing nothing) when out of bounds or no memory.
+pub fn Instance.memory_write(mut inst: Instance, offset: u64, bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let mlen = inst.mem.len()
+    if offset > mlen || n > mlen - offset { return false }
+    for i in 0..n { inst.mem[offset + i] = bytes[i] }
+    true
+}
+
+/// Reads up to `len` bytes at `offset`, clamped to the current memory size.
+pub fn Instance.memory_read(inst: Instance, offset: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let mlen = inst.mem.len()
+    if offset >= mlen { return out }
+    let avail = mlen - offset
+    let n = if len < avail { len } else { avail }
+    for i in 0..n { out.push(inst.mem[offset + i]) }
+    out
+}
+
+/// Text appended so far by the `env.log` host import (lossy UTF-8).
+pub fn Instance.logs(inst: Instance) -> str { inst.logs.clone() }
+
+/// Text appended so far by the `env.notify` host import (lossy UTF-8).
+pub fn Instance.notifications(inst: Instance) -> str { inst.notifications.clone() }
+
+/// Clears the accumulated `env.log` output.
+pub fn Instance.clear_logs(mut inst: Instance) { inst.logs = "" }
+
+/// Clears the accumulated `env.notify` output.
+pub fn Instance.clear_notifications(mut inst: Instance) { inst.notifications = "" }
+
+/// Remaining fuel after the most recent call (or start function run).
+pub fn Instance.fuel_left(inst: Instance) -> u64 { inst.fuel }
+
+// ---------------------------------------------------------------------------
+// Instantiation
+// ---------------------------------------------------------------------------
+
+/// Instantiates a loaded module with the default [[MAX_PAGES]] memory ceiling.
+pub fn instantiate(module: Module) -> Instance fails { Error } {
+    instantiate_with_memory_limit(module, MAX_PAGES)?
+}
+
+/// Instantiates a loaded module with a host-selected memory ceiling. `max_pages_cap` is clamped
+/// to [[MAX_PAGES]]; a module whose initial memory exceeds the effective cap fails with
+/// `ErrorKind.MemoryLimit`, and `memory.grow` never grows past `min(declared max, cap)`.
+/// Only host functions `env.log` and `env.notify` with signature `(i32, i32) -> ()` may be
+/// imported; any other import fails with an [[Error]]. Active data and element segments are
+/// applied, globals initialized, and the `start` function (if any) runs under a fresh fuel
+/// budget (a trap fails with `ErrorKind.StartTrap`).
+pub fn instantiate_with_memory_limit(module: Module, max_pages_cap: u64) -> Instance fails { Error } {
+    let page_cap: u64 = if max_pages_cap < MAX_PAGES { max_pages_cap } else { MAX_PAGES }
+    if module.other_imports != 0 {
+        fail Error { kind: .ImportNotAllowed, offset: 0, message: "table, memory and global imports are not allowed" }
+    }
+    for i in 0..module.imports.len() {
+        let hk = module.imports[i].host_kind
+        let mod_ok: bool = module.imports[i].module == "env"
+        let name_ok: bool = module.imports[i].name == "log" || module.imports[i].name == "notify"
+        if !mod_ok || !name_ok {
+            fail Error { kind: .ImportNotAllowed, offset: 0, message: "only env.log and env.notify host imports are allowed" }
+        }
+        if hk == 0 {
+            fail Error { kind: .ImportType, offset: 0, message: "host import must have type (i32, i32) -> ()" }
+        }
+    }
+    let pages: u64 = 0
+    let max_pages: u64 = 0
+    let has_memory: bool = false
+    let mem: Vec<u8> = []
+    let mcfg: Option<Limits> = module.memory
+    if mcfg is .Some(lim) {
+        has_memory = true
+        let minp = lim.min.to_u64()
+        if minp > page_cap {
+            fail Error { kind: .MemoryLimit, offset: 0, message: "initial memory exceeds the configured sandbox limit" }
+        }
+        pages = minp
+        if lim.max >= 0 {
+            let mx = lim.max.to_u64()
+            max_pages = if mx < page_cap { mx } else { page_cap }
+        } else {
+            max_pages = page_cap
+        }
+        mem.resize_u8(pages * PAGE_SIZE, 0)
+    }
+    for d in module.datas {
+        if d.active {
+            let off = d.offset
+            let n = d.bytes.len()
+            let mlen = mem.len()
+            if off > mlen || n > mlen - off {
+                fail Error { kind: .DataOutOfBounds, offset: 0, message: "data segment does not fit in memory" }
+            }
+            for i in 0..n {
+                let b = d.bytes[i]
+                mem[off + i] = b
+            }
+        }
+    }
+    let table: Vec<u32> = []
+    if module.tables.len() > 0 {
+        let tmin = module.tables[0].min.to_u64()
+        for _ in 0..tmin { table.push(UNINIT_TABLE) }
+        for e in module.elems {
+            let off = e.offset
+            let n = e.funcs.len()
+            let tlen = table.len()
+            if off > tlen || n > tlen - off {
+                fail Error { kind: .TableOutOfBounds, offset: 0, message: "element segment does not fit in table" }
+            }
+            for i in 0..n {
+                let f = e.funcs[i]
+                table[off + i] = f
+            }
+        }
+    } else if module.elems.len() > 0 {
+        fail Error { kind: .TableOutOfBounds, offset: 0, message: "element segment without a table" }
+    }
+    let globals: Vec<u64> = []
+    for g in module.globals { globals.push(g.init) }
+    let inst = Instance {
+        module: module.clone()
+        mem: mem
+        pages: pages
+        max_pages: max_pages
+        has_memory: has_memory
+        globals: globals
+        table: table
+        logs: ""
+        notifications: ""
+        fuel: 0
+        stack: []
+        locals: []
+        labels: []
+        frames: []
+    }
+    let st: Option<u32> = inst.module.start
+    if st is .Some(sfi) {
+        inst.fuel = FUEL_PER_CALL
+        let r = run_start(mut inst, sfi)
+        match r {
+            .Ok(_) => {}
+            .Err(_) => fail Error { kind: .StartTrap, offset: 0, message: "start function trapped" }
+        }
+    }
+    inst
+}
+
+priv fn run_start(mut inst: Instance, sfi: u32) -> Result<u64, Trap> {
+    try { invoke(mut inst, sfi, [])? }
+}

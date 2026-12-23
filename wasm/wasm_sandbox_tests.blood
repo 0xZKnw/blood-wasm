@@ -1,0 +1,583 @@
+namespace wasm_sandbox_tests
+
+// Embedded WASM fixtures for the sandbox/audit regressions. Each module is
+// hand-built to exercise one parser or runtime boundary.
+
+priv const M_SECTION_UNDERFLOW: [u8; 11] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x00\x01"
+priv const M_RETURN_SBASE: [u8; 43] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\x7f\x03\x03\x02\x00\x00\x07\x08\x01\x04\x6d\x61\x69\x6e\x00\x01\x0a\x0b\x02\x02\x00\x0b\x06\x00\x41\x00\x10\x00\x0b"
+priv const M_HUGE_TYPES: [u8; 15] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x05\xff\xff\xff\xff\x0f"
+priv const M_HUGE_IMPORTS: [u8; 15] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x02\x05\xff\xff\xff\xff\x0f"
+priv const M_HUGE_FUNCS: [u8; 21] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x05\xff\xff\xff\xff\x0f"
+priv const M_HUGE_EXPORTS: [u8; 15] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x07\x05\xff\xff\xff\xff\x0f"
+priv const M_HUGE_GLOBALS: [u8; 15] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x06\x05\xff\xff\xff\xff\x0f"
+priv const M_HUGE_ELEMS: [u8; 15] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x09\x05\xff\xff\xff\xff\x0f"
+priv const M_HUGE_DATAS: [u8; 15] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x0b\x05\xff\xff\xff\xff\x0f"
+priv const M_HUGE_LOCALS: [u8; 30] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x0a\x01\x08\x01\xff\xff\xff\xff\x0f\x7f\x0b"
+priv const M_HUGE_DECLS: [u8; 28] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x08\x01\x06\xff\xff\xff\xff\x0f\x0b"
+priv const M_HUGE_BODY: [u8; 26] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x06\x01\xff\xff\xff\xff\x0f"
+priv const M_HUGE_BRTABLE: [u8; 35] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x0f\x01\x0d\x00\x02\x40\x41\x00\x0e\xff\xff\xff\xff\x0f\x0b\x0b"
+priv const M_HUGE_SELECT: [u8; 37] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x11\x01\x0f\x00\x41\x00\x41\x01\x41\x01\x1c\xff\xff\xff\xff\x0f\x1b\x0b"
+priv const M_TABLE_HUGE_MIN: [u8; 16] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x04\x06\x01\x70\x00\xa1\x8d\x06"
+priv const M_TABLE_HUGE_MAX: [u8; 19] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x04\x09\x01\x70\x01\x01\xff\xff\xff\xff\x0f"
+priv const M_MEM_HUGE_MIN: [u8; 14] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x05\x04\x01\x00\x81\x02"
+priv const M_MEM_MAX_HUGE: [u8; 18] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x05\x08\x01\x01\x00\xff\xff\xff\xff\x0f"
+priv const M_LOCALS_CALLSTACK: [u8; 36] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x07\x05\x01\x01\x66\x00\x00\x0a\x09\x01\x07\x01\xa0\x1f\x7f\x10\x00\x0b"
+priv const M_LABEL_OVERFLOW: [u8; 227] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x07\x05\x01\x01\x66\x00\x00\x0a\xc7\x01\x01\xc4\x01\x00\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x02\x40\x10\x00\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b"
+priv const M_MEM2: [u8; 13] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x05\x03\x01\x00\x02"
+priv const M_GROW_CAP: [u8; 67] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x0a\x02\x60\x00\x01\x7f\x60\x01\x7f\x01\x7f\x03\x03\x02\x00\x01\x05\x08\x01\x01\x00\xff\xff\xff\xff\x0f\x07\x0f\x02\x04\x73\x69\x7a\x65\x00\x00\x04\x67\x72\x6f\x77\x00\x01\x0a\x0d\x02\x04\x00\x3f\x00\x0b\x06\x00\x20\x00\x40\x00\x0b"
+priv const M_LOG_SAY: [u8; 59] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x06\x01\x60\x02\x7f\x7f\x00\x02\x0b\x01\x03\x65\x6e\x76\x03\x6c\x6f\x67\x00\x00\x03\x02\x01\x00\x05\x03\x01\x00\x02\x07\x07\x01\x03\x73\x61\x79\x00\x01\x0a\x0a\x01\x08\x00\x20\x00\x20\x01\x10\x00\x0b"
+priv const M_NOTIFY_SAY: [u8; 62] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x06\x01\x60\x02\x7f\x7f\x00\x02\x0e\x01\x03\x65\x6e\x76\x06\x6e\x6f\x74\x69\x66\x79\x00\x00\x03\x02\x01\x00\x05\x03\x01\x00\x02\x07\x07\x01\x03\x73\x61\x79\x00\x01\x0a\x0a\x01\x08\x00\x20\x00\x20\x01\x10\x00\x0b"
+priv const M_LOG_FLOOD: [u8; 70] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x09\x02\x60\x02\x7f\x7f\x00\x60\x00\x00\x02\x0b\x01\x03\x65\x6e\x76\x03\x6c\x6f\x67\x00\x00\x03\x02\x01\x01\x05\x03\x01\x00\x01\x07\x09\x01\x05\x66\x6c\x6f\x6f\x64\x00\x01\x0a\x10\x01\x0e\x00\x03\x40\x41\x00\x41\xe8\x07\x10\x00\x0c\x00\x0b\x0b"
+priv const M_NO_MEM_LOG: [u8; 57] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x09\x02\x60\x02\x7f\x7f\x00\x60\x00\x00\x02\x0b\x01\x03\x65\x6e\x76\x03\x6c\x6f\x67\x00\x00\x03\x02\x01\x01\x07\x07\x01\x03\x73\x61\x79\x00\x01\x0a\x0a\x01\x08\x00\x41\x00\x41\x00\x10\x00\x0b"
+priv const M_MEM_BULK_BIG: [u8; 72] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x07\x01\x60\x03\x7f\x7f\x7f\x00\x03\x03\x02\x00\x00\x05\x03\x01\x00\x20\x07\x0f\x02\x04\x63\x6f\x70\x79\x00\x00\x04\x66\x69\x6c\x6c\x00\x01\x0a\x1a\x02\x0c\x00\x20\x00\x20\x01\x20\x02\xfc\x0a\x00\x00\x0b\x0b\x00\x20\x00\x20\x01\x20\x02\xfc\x0b\x00\x0b"
+priv const M_BR_ARITY: [u8; 364] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x47\x02\x60\x00\x00\x60\x00\x40\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x03\x02\x01\x00\x07\x08\x01\x04\x6d\x61\x69\x6e\x00\x00\x0a\x8a\x02\x01\x87\x02\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x02\x01\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x41\x00\x0c\x00\x0b\x0b"
+priv const M_LOCALS_4000: [u8; 37] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x07\x08\x01\x04\x77\x6f\x72\x6b\x00\x00\x0a\x07\x01\x05\x01\xa0\x1f\x7f\x0b"
+priv const M_RET7: [u8; 37] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\x7f\x03\x02\x01\x00\x07\x08\x01\x04\x6d\x61\x69\x6e\x00\x00\x0a\x06\x01\x04\x00\x41\x07\x0b"
+priv const M_SPIN: [u8; 39] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x07\x08\x01\x04\x73\x70\x69\x6e\x00\x00\x0a\x09\x01\x07\x00\x03\x40\x0c\x00\x0b\x0b"
+priv const M_START_SPIN: [u8; 32] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x08\x01\x00\x0a\x09\x01\x07\x00\x03\x40\x0c\x00\x0b\x0b"
+priv const M_CALL_INDIRECT_NONE: [u8; 40] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\x7f\x03\x02\x01\x00\x07\x08\x01\x04\x6d\x61\x69\x6e\x00\x00\x0a\x09\x01\x07\x00\x41\x00\x11\x00\x00\x0b"
+priv const M_CALL_INDIRECT_BIG: [u8; 323] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x8a\x01\x03\x60\x40\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x00\x60\x40\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x7e\x00\x60\x00\x00\x03\x03\x02\x00\x02\x04\x04\x01\x70\x00\x01\x07\x08\x01\x04\x6d\x61\x69\x6e\x00\x01\x09\x07\x01\x00\x41\x00\x0b\x01\x00\x0a\x8d\x01\x02\x02\x00\x0b\x87\x01\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x42\x00\x41\x00\x11\x01\x00\x0b"
+priv const M_EXPORT_OOB: [u8; 15] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x07\x05\x01\x01\x66\x00\x05"
+priv const M_START_OOB: [u8; 11] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x08\x01\x05"
+priv const M_START_BADTYPE: [u8; 28] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x05\x01\x60\x01\x7f\x00\x03\x02\x01\x00\x08\x01\x00\x0a\x04\x01\x02\x00\x0b"
+priv const M_DATA_LOAD_OOB: [u8; 25] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x05\x03\x01\x00\x01\x0b\x0a\x01\x00\x41\xff\xff\x03\x0b\x02\x61\x62"
+priv const M_ELEM_LOAD_OOB: [u8; 23] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x04\x04\x01\x70\x00\x01\x09\x07\x01\x00\x41\x01\x0b\x01\x00"
+priv const M_ELEM_FUNC_OOB: [u8; 23] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x04\x04\x01\x70\x00\x01\x09\x07\x01\x00\x41\x00\x0b\x01\x05"
+priv const M_ORDER: [u8; 17] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x07\x01\x00\x01\x04\x01\x60\x00\x00"
+priv const M_DUP: [u8; 14] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x01\x00\x01\x01\x00"
+priv const M_UNKNOWN_SEC: [u8; 10] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x0d\x00"
+priv const M_BAD_UTF8_NAME: [u8; 15] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x07\x05\x01\x01\xff\x00\x00"
+
+// ---------------------------------------------------------------------------
+// Deterministic helpers
+// ---------------------------------------------------------------------------
+
+priv fn pi(x: i32) -> u64 { wasm.pack_i32(x) }
+
+priv fn u_i32(v: u64) -> i32 { wasm.unpack_i32(v) }
+
+priv fn load_err_kind(bytes: [u8]) -> Option<wasm.ErrorKind> {
+    try {
+        let _ = wasm.load(bytes)?
+        .None
+    } catch { e => .Some(e.kind) }
+}
+
+priv fn inst_err_kind(bytes: [u8]) -> Option<wasm.ErrorKind> {
+    try {
+        let m = wasm.load(bytes)?
+        let _ = wasm.instantiate(m)?
+        .None
+    } catch { e => .Some(e.kind) }
+}
+
+priv fn inst_cap_kind(bytes: [u8], cap: u64) -> Option<wasm.ErrorKind> {
+    try {
+        let m = wasm.load(bytes)?
+        let _ = wasm.instantiate_with_memory_limit(m, cap)?
+        .None
+    } catch { e => .Some(e.kind) }
+}
+
+priv fn boot(bytes: [u8]) -> wasm.Instance fails { wasm.Error } {
+    let m = wasm.load(bytes)?
+    wasm.instantiate(m)?
+}
+
+priv fn boot_cap(bytes: [u8], cap: u64) -> wasm.Instance fails { wasm.Error } {
+    let m = wasm.load(bytes)?
+    wasm.instantiate_with_memory_limit(m, cap)?
+}
+
+priv fn trap_of(mut inst: wasm.Instance, name: str, args: [u64]) -> Option<wasm.Trap> {
+    try {
+        let _ = inst.call(name, args)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn ok_call(mut inst: wasm.Instance, name: str, args: [u64]) -> u64 {
+    let r: Option<u64> = try { inst.call(name, args)? } catch { wasm.Trap.Unreachable | wasm.Trap.OutOfBounds | wasm.Trap.DivByZero | wasm.Trap.IntegerOverflow | wasm.Trap.InvalidConversion | wasm.Trap.CallStack | wasm.Trap.Undefined | wasm.Trap.TypeMismatch | wasm.Trap.NoMemory | wasm.Trap.BadFunction | wasm.Trap.BadIndirectCall | wasm.Trap.Fuel | wasm.Trap.StackUnderflow | wasm.Trap.Unsupported => .None }
+    r ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Loader regressions and structural validation
+// ---------------------------------------------------------------------------
+
+test "regression: section boundary underflow in load is a clean error" {
+    assert load_err_kind(M_SECTION_UNDERFLOW) == .Some(.Truncated)
+    // Other structural failures stay typed Errors.
+    assert load_err_kind(M_ORDER) == .Some(.Malformed)
+    assert load_err_kind(M_DUP) == .Some(.Malformed)
+    assert load_err_kind(M_UNKNOWN_SEC) == .Some(.Unsupported)
+    assert load_err_kind(M_BAD_UTF8_NAME) == .Some(.Malformed)
+}
+
+test "regression: malformed return stack effect traps StackUnderflow, not host bounds" {
+    let inst = boot(M_RETURN_SBASE)?
+    assert trap_of(mut inst, "main", []) == .Some(.StackUnderflow)
+    // A trap does not poison the instance.
+    assert trap_of(mut inst, "main", []) == .Some(.StackUnderflow)
+}
+
+test "loader caps huge counts, body sizes, br_tables and nesting with TooLarge" {
+    assert load_err_kind(M_HUGE_TYPES) == .Some(.TooLarge)
+    assert load_err_kind(M_HUGE_IMPORTS) == .Some(.TooLarge)
+    assert load_err_kind(M_HUGE_FUNCS) == .Some(.TooLarge)
+    assert load_err_kind(M_HUGE_EXPORTS) == .Some(.TooLarge)
+    assert load_err_kind(M_HUGE_GLOBALS) == .Some(.TooLarge)
+    assert load_err_kind(M_HUGE_ELEMS) == .Some(.TooLarge)
+    assert load_err_kind(M_HUGE_DATAS) == .Some(.TooLarge)
+    assert load_err_kind(M_HUGE_LOCALS) == .Some(.TooLarge)
+    assert load_err_kind(M_HUGE_DECLS) == .Some(.TooLarge)
+    assert load_err_kind(M_HUGE_BODY) == .Some(.TooLarge)
+    assert load_err_kind(M_HUGE_BRTABLE) == .Some(.TooLarge)
+    assert load_err_kind(M_HUGE_SELECT) == .Some(.TooLarge)
+    // Moderate nesting is accepted; exceeding MAX_BLOCK_DEPTH is rejected.
+    let deep_bad = deep_blocks_module(wasm.MAX_BLOCK_DEPTH + 8u64)
+    assert load_err_kind(deep_bad.view_of()) == .Some(.TooLarge)
+    let deep_ok = deep_blocks_module(64u64)
+    assert load_err_kind(deep_ok.view_of()) is .None
+    let m = wasm.load(deep_ok.view_of())?
+    let _ = wasm.instantiate(m)?
+}
+
+test "loader validates limits, indexes, names and data/element bounds" {
+    assert load_err_kind(M_TABLE_HUGE_MIN) == .Some(.TooLarge)
+    assert load_err_kind(M_TABLE_HUGE_MAX) == .Some(.TooLarge)
+    assert load_err_kind(M_MEM_HUGE_MIN) == .Some(.MemoryLimit)
+    // Declared memory max above the host cap is clamped, not rejected.
+    assert load_err_kind(M_MEM_MAX_HUGE) is .None
+    let capped_mem = boot(M_MEM_MAX_HUGE)?
+    assert capped_mem.has_memory()
+    assert capped_mem.memory_len() == 0u64
+    assert load_err_kind(M_DATA_LOAD_OOB) == .Some(.DataOutOfBounds)
+    assert load_err_kind(M_ELEM_LOAD_OOB) == .Some(.TableOutOfBounds)
+    assert load_err_kind(M_ELEM_FUNC_OOB) == .Some(.Malformed)
+    assert load_err_kind(M_EXPORT_OOB) == .Some(.Malformed)
+    assert load_err_kind(M_START_OOB) == .Some(.Malformed)
+    assert load_err_kind(M_START_BADTYPE) == .Some(.Malformed)
+    // Local static data/element bounds are checked at load, so instantiation
+    // cannot hit a surprise after doing work.
+    assert inst_err_kind(M_DATA_LOAD_OOB) == .Some(.DataOutOfBounds)
+    assert inst_err_kind(M_ELEM_LOAD_OOB) == .Some(.TableOutOfBounds)
+}
+
+test "loader rejects oversized modules before copying or parsing" {
+    let big: Vec<u8> = []
+    for _ in 0..((wasm.MAX_MODULE_BYTES / 1024u64) + 1u64) {
+        for _ in 0..1024u64 { big.push(0u8) }
+    }
+    assert big.len() > wasm.MAX_MODULE_BYTES
+    assert load_err_kind(big.view_of()) == .Some(.TooLarge)
+}
+
+// ---------------------------------------------------------------------------
+// Memory ceilings and host bounds
+// ---------------------------------------------------------------------------
+
+test "memory.grow respects MAX_PAGES, declared limits and host page caps" {
+    let inst = boot(M_GROW_CAP)?
+    assert u_i32(ok_call(mut inst, "size", [])) == 0
+    // A single huge delta is rejected without touching memory.
+    assert u_i32(ok_call(mut inst, "grow", [pi(257)])) == -1
+    assert u_i32(ok_call(mut inst, "size", [])) == 0
+    assert u_i32(ok_call(mut inst, "grow", [pi(-1)])) == -1
+    assert u_i32(ok_call(mut inst, "size", [])) == 0
+    assert u_i32(ok_call(mut inst, "grow", [pi(2)])) == 0
+    assert u_i32(ok_call(mut inst, "size", [])) == 2
+    assert inst.memory_len() == 131072u64
+    assert u_i32(ok_call(mut inst, "grow", [pi(255)])) == -1
+    assert u_i32(ok_call(mut inst, "grow", [pi(0)])) == 2
+
+    // Host-selected lower cap: initial 0 fits, growth stops at 2 pages.
+    let capped = boot_cap(M_GROW_CAP, 4u64)?
+    assert u_i32(ok_call(mut capped, "grow", [pi(5)])) == -1
+    assert u_i32(ok_call(mut capped, "grow", [pi(2)])) == 0
+    assert u_i32(ok_call(mut capped, "size", [])) == 2
+    assert u_i32(ok_call(mut capped, "grow", [pi(1)])) == 2
+    assert u_i32(ok_call(mut capped, "grow", [pi(1)])) == 3
+    assert u_i32(ok_call(mut capped, "grow", [pi(1)])) == -1
+    assert u_i32(ok_call(mut capped, "size", [])) == 4
+    assert capped.memory_len() == 262144u64
+
+    let zero_cap = boot_cap(M_GROW_CAP, 0u64)?
+    assert u_i32(ok_call(mut zero_cap, "grow", [pi(1)])) == -1
+    assert u_i32(ok_call(mut zero_cap, "size", [])) == 0
+
+    // A module requiring 2 initial pages cannot instantiate under a 1-page cap.
+    assert inst_cap_kind(M_MEM2, 1u64) == .Some(.MemoryLimit)
+    let two = boot_cap(M_MEM2, 2u64)?
+    assert two.memory_len() == 131072u64
+    // A requested cap above MAX_PAGES clamps down silently.
+    assert inst_cap_kind(M_MEM2, wasm.MAX_PAGES + 50u64) is .None
+}
+
+test "memory_write and memory_read reject overflowing offsets cleanly" {
+    let inst = boot(M_MEM2)?
+    assert inst.memory_len() == 131072u64
+    assert inst.memory_write(0, [1, 2, 3])
+    let head = inst.memory_read(0, 3)
+    assert head.len() == 3u64 && head[0] == 1 && head[1] == 2 && head[2] == 3
+    assert inst.memory_write(std.u64.MAX, [1]) == false
+    assert inst.memory_write(std.u64.MAX - 1u64, [1, 2]) == false
+    assert inst.memory_write(131071, [9])
+    assert inst.memory_write(131071, [1, 2]) == false
+    assert inst.memory_read(std.u64.MAX, std.u64.MAX).len() == 0u64
+    assert inst.memory_read(131000, std.u64.MAX).len() == 72u64
+    assert inst.memory_read(131072, 1).len() == 0u64
+    assert inst.memory_read(131071, 10).len() == 1u64
+    assert inst.memory_read(0, 0).len() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Host imports: range clamping, fuel and output caps
+// ---------------------------------------------------------------------------
+
+test "host log/notify clamp ranges, charge fuel and cap accumulated output" {
+    let say = boot(M_LOG_SAY)?
+    assert say.memory_len() == 131072u64
+    ok_call(mut say, "say", [pi(-1), pi(-1)])
+    ok_call(mut say, "say", [pi(-1), pi(10)])
+    ok_call(mut say, "say", [pi(0x7fff_ffff), pi(0x7fff_ffff)])
+    assert say.logs() == ""
+    // Range crossing the end of memory is clamped (72 bytes at 131000).
+    ok_call(mut say, "say", [pi(131000), pi(100)])
+    assert say.logs().len() == 72u64
+    // Huge range is clamped to memory, charged per byte, and capped.
+    let before = say.logs().len()
+    ok_call(mut say, "say", [pi(0), pi(200000)])
+    assert before == 72u64
+    assert say.logs().len() == wasm.MAX_LOG_BYTES
+    assert say.fuel_left() < wasm.FUEL_PER_CALL - 131072u64
+    ok_call(mut say, "say", [pi(0), pi(10)])
+    assert say.logs().len() == wasm.MAX_LOG_BYTES
+    say.clear_logs()
+    assert say.logs() == ""
+
+    // Notify has its own independent cap and buffer.
+    let notify = boot(M_NOTIFY_SAY)?
+    ok_call(mut notify, "say", [pi(0), pi(131072)])
+    assert notify.notifications().len() == wasm.MAX_LOG_BYTES
+    assert notify.logs() == ""
+    ok_call(mut notify, "say", [pi(0), pi(131072)])
+    assert notify.notifications().len() == wasm.MAX_LOG_BYTES
+    notify.clear_notifications()
+    assert notify.notifications() == ""
+
+    // A module without linear memory can still call log(0, 0) safely.
+    let nomem = boot(M_NO_MEM_LOG)?
+    assert !nomem.has_memory()
+    assert ok_call(mut nomem, "say", []) == 0u64
+    assert nomem.logs() == ""
+}
+
+test "host log loop stops at cap and burns fuel instead of growing memory" {
+    let inst = boot(M_LOG_FLOOD)?
+    assert trap_of(mut inst, "flood", []) == .Some(.Fuel)
+    assert inst.fuel_left() == 0u64
+    assert inst.logs().len() == wasm.MAX_LOG_BYTES
+    assert trap_of(mut inst, "flood", []) == .Some(.Fuel)
+    assert inst.logs().len() == wasm.MAX_LOG_BYTES
+    inst.clear_logs()
+    assert inst.logs() == ""
+}
+
+test "host log truncates on a UTF-8 character boundary at the cap" {
+    let inst = boot(M_LOG_SAY)?
+    let euro: Vec<u8> = []
+    for _ in 0..21846u64 {
+        euro.push(0xE2)
+        euro.push(0x82)
+        euro.push(0xAC)
+    }
+    assert euro.len() == 65538u64
+    assert inst.memory_write(0, euro.view_of())
+    ok_call(mut inst, "say", [pi(0), pi(65538)])
+    // 65536 is not a multiple of 3; the floor boundary is 65535.
+    assert inst.logs().len() == 65535u64
+    assert inst.logs().len() <= wasm.MAX_LOG_BYTES
+    assert inst.logs().ends_with("€")
+}
+
+// ---------------------------------------------------------------------------
+// Fuel accounting
+// ---------------------------------------------------------------------------
+
+test "bulk memory.copy and memory.fill charge fuel per byte" {
+    let inst = boot(M_MEM_BULK_BIG)?
+    assert inst.memory_len() == 2097152u64
+    ok_call(mut inst, "fill", [pi(10), pi(0x42), pi(5)])
+    let chunk = inst.memory_read(10, 5)
+    assert chunk.len() == 5u64 && chunk[0] == 0x42 && chunk[4] == 0x42
+    ok_call(mut inst, "copy", [pi(0), pi(0), pi(100000)])
+    assert inst.fuel_left() < wasm.FUEL_PER_CALL - 100000u64
+    ok_call(mut inst, "fill", [pi(0), pi(65), pi(50000)])
+    assert inst.fuel_left() < wasm.FUEL_PER_CALL - 50000u64
+    // In-bounds huge work exceeds the per-call budget and traps Fuel.
+    assert trap_of(mut inst, "copy", [pi(0), pi(0), pi(2000000)]) == .Some(.Fuel)
+    assert inst.fuel_left() == 0u64
+    assert trap_of(mut inst, "fill", [pi(0), pi(65), pi(2000000)]) == .Some(.Fuel)
+    assert inst.fuel_left() == 0u64
+    // Out-of-bounds is reported before charging work.
+    assert trap_of(mut inst, "copy", [pi(0), pi(0), pi(3000000)]) == .Some(.OutOfBounds)
+    assert trap_of(mut inst, "fill", [pi(0), pi(65), pi(3000000)]) == .Some(.OutOfBounds)
+}
+
+test "fuel accounts for locals setup, return copies, arity copies and start" {
+    let locals = boot(M_LOCALS_4000)?
+    assert ok_call(mut locals, "work", []) == 0u64
+    assert locals.fuel_left() == wasm.FUEL_PER_CALL - 4001u64
+
+    let ret = boot(M_RET7)?
+    assert ok_call(mut ret, "main", []) == 7u64
+    assert ret.fuel_left() == wasm.FUEL_PER_CALL - 3u64
+
+    let br = boot(M_BR_ARITY)?
+    assert ok_call(mut br, "main", []) == 0u64
+    assert br.fuel_left() == wasm.FUEL_PER_CALL - 195u64
+
+    let spin = boot(M_SPIN)?
+    assert trap_of(mut spin, "spin", []) == .Some(.Fuel)
+    assert spin.fuel_left() == 0u64
+    // Next call gets a fresh fuel budget.
+    assert trap_of(mut spin, "spin", []) == .Some(.Fuel)
+    assert spin.fuel_left() == 0u64
+
+    // The start function runs under the same fuel limit and fails cleanly.
+    assert inst_err_kind(M_START_SPIN) == .Some(.StartTrap)
+}
+
+test "adversarial control flow traps instead of corrupting the host" {
+    let inst = boot(M_CALL_INDIRECT_NONE)?
+    assert trap_of(mut inst, "main", []) == .Some(.BadIndirectCall)
+    // Instance remains usable after the trap.
+    assert trap_of(mut inst, "main", []) == .Some(.BadIndirectCall)
+
+    // call_indirect signature comparison is charged against fuel: 64 args
+    // (64) + index const (1) + call_indirect (1) + 64 type comparisons (64).
+    let big = boot(M_CALL_INDIRECT_BIG)?
+    assert trap_of(mut big, "main", []) == .Some(.TypeMismatch)
+    assert big.fuel_left() == wasm.FUEL_PER_CALL - 130u64
+}
+
+test "runtime value stack, label stack and active locals are bounded" {
+    let stack_inst = boot(stack_blow_module(wasm.MAX_VALUE_STACK))?
+    assert trap_of(mut stack_inst, "main", []) == .Some(.CallStack)
+    assert stack_inst.fuel_left() > 0u64
+
+    let locals_inst = boot(M_LOCALS_CALLSTACK)?
+    assert trap_of(mut locals_inst, "f", []) == .Some(.CallStack)
+    assert locals_inst.fuel_left() > wasm.FUEL_PER_CALL - 100000u64
+
+    let labels_inst = boot(M_LABEL_OVERFLOW)?
+    assert trap_of(mut labels_inst, "f", []) == .Some(.CallStack)
+    assert labels_inst.fuel_left() > wasm.FUEL_PER_CALL - 100000u64
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic fuzzing (no host traps allowed on any input)
+// ---------------------------------------------------------------------------
+
+priv fn probe_call(mut inst: wasm.Instance, name: str, args: [u64]) {
+    let _ = try {
+        let _ = inst.call(name, args)?
+        true
+    } catch { wasm.Trap.Unreachable | wasm.Trap.OutOfBounds | wasm.Trap.DivByZero | wasm.Trap.IntegerOverflow | wasm.Trap.InvalidConversion | wasm.Trap.CallStack | wasm.Trap.Undefined | wasm.Trap.TypeMismatch | wasm.Trap.NoMemory | wasm.Trap.BadFunction | wasm.Trap.BadIndirectCall | wasm.Trap.Fuel | wasm.Trap.StackUnderflow | wasm.Trap.Unsupported => false }
+}
+
+priv fn probe_calls(mut inst: wasm.Instance) {
+    probe_call(mut inst, "main", [])
+    probe_call(mut inst, "work", [])
+    probe_call(mut inst, "size", [])
+    probe_call(mut inst, "grow", [1])
+    probe_call(mut inst, "say", [0, 1000])
+    probe_call(mut inst, "copy", [0, 0, 1000])
+    probe_call(mut inst, "fill", [0, 65, 1000])
+}
+
+priv fn fuzz_probe(bytes: [u8]) -> u64 {
+    let m = wasm.load(bytes) catch { wasm.Error { .. } => return 0u64 }
+    let inst = wasm.instantiate(m) catch { wasm.Error { .. } => return 0u64 }
+    probe_calls(mut inst)
+    1u64
+}
+
+priv fn rng_next(x: u64) -> u64 {
+    let a = x ^ (x << 13)
+    let b = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+priv fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn fuzz_mutate(base: [u8], seed: u64, count: u64) -> u64 {
+    let s = seed
+    let done = 0u64
+    for _ in 0..count {
+        let b = copy_bytes(base)
+        s = rng_next(s)
+        let rounds = (s & 3u64) + 1u64
+        for _ in 0..rounds {
+            s = rng_next(s)
+            let len = b.len()
+            let op = s & 3u64
+            if op == 0u64 && len > 0u64 {
+                let pos = (s >> 8) % len
+                let bit = ((s >> 16) & 7u64).to_u8()
+                b[pos] = b[pos] ^ (1u8 << bit)
+            } else if op == 1u64 && len > 0u64 {
+                let pos = (s >> 8) % len
+                b[pos] = ((s >> 24) & 0xffu64).to_u8()
+            } else if op == 2u64 && len > 0u64 {
+                let pos = (s >> 8) % (len + 1u64)
+                b.truncate(pos)
+            } else {
+                let extra = ((s >> 8) % 8u64) + 1u64
+                for _ in 0..extra {
+                    s = rng_next(s)
+                    b.push((s >> 24).to_u8())
+                }
+            }
+        }
+        let _ = fuzz_probe(b.view_of())
+        done += 1u64
+    }
+    done
+}
+
+priv fn probe_truncations(src: [u8]) -> u64 {
+    let seen = 0u64
+    for cut in 0..(src.len() + 1u64) {
+        let b: Vec<u8> = []
+        for i in 0..cut { b.push(src[i]) }
+        let _ = fuzz_probe(b.view_of())
+        seen += 1u64
+    }
+    seen
+}
+
+test "fuzz: 2000 random and magic-prefixed modules never host-trap" {
+    let s: u64 = 0x9e37_79b9_7f4a_7c15u64
+    let instantiated = 0u64
+    for k in 0..2000u64 {
+        s = rng_next(s)
+        let b: Vec<u8> = []
+        if k % 11u64 == 0u64 {
+            // Unstructured bytes of varying lengths, including short/empty inputs.
+            let n = s % 48u64
+            for _ in 0..n {
+                s = rng_next(s)
+                b.push((s >> 24).to_u8())
+            }
+        } else {
+            // Valid header plus deterministic random section bytes (lengths 8..188).
+            b.push(0)
+            b.push(0x61)
+            b.push(0x73)
+            b.push(0x6d)
+            b.push(1)
+            b.push(0)
+            b.push(0)
+            b.push(0)
+            let n = (s >> 8) % 180u64
+            for _ in 0..n {
+                s = rng_next(s)
+                b.push((s >> 24).to_u8())
+            }
+        }
+        instantiated += fuzz_probe(b.view_of())
+    }
+    assert instantiated <= 2000u64
+}
+
+test "fuzz: bit-flips, truncations and extensions of valid modules stay clean" {
+    let cases = 0u64
+    cases += fuzz_mutate(M_RET7, 0x1111_2222_3333_4444u64, 160u64)
+    cases += fuzz_mutate(M_GROW_CAP, 0x5555_6666_7777_8888u64, 160u64)
+    cases += fuzz_mutate(M_BR_ARITY, 0x9999_aaaa_bbbb_ccccu64, 160u64)
+    cases += fuzz_mutate(M_LOG_SAY, 0xdddd_eeee_ffff_0001u64, 160u64)
+    cases += fuzz_mutate(M_MEM_BULK_BIG, 0x0f1e_2d3c_4b5a_6978u64, 160u64)
+    assert cases == 800u64
+}
+
+test "fuzz: every truncation of valid modules stays clean" {
+    assert probe_truncations(M_GROW_CAP) == 68u64
+    assert probe_truncations(M_LOG_SAY) == 60u64
+    assert probe_truncations(M_RET7) == 38u64
+    // Extending a valid module is also either accepted or a clean Error.
+    let ext = copy_bytes(M_RET7)
+    ext.push(0u8)
+    ext.push(0u8)
+    let _ = fuzz_probe(ext.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic module builder for deep block nesting
+// ---------------------------------------------------------------------------
+
+priv fn push_uleb(mut out: Vec<u8>, value: u64) {
+    let v = value
+    let more = true
+    while more {
+        let b = (v & 0x7fu64).to_u8()
+        v = v >> 7
+        if v == 0u64 {
+            out.push(b)
+            more = false
+        } else {
+            out.push(b | 0x80u8)
+        }
+    }
+}
+
+priv fn add_section(mut out: Vec<u8>, id: u8, payload: [u8]) {
+    out.push(id)
+    push_uleb(mut out, payload.len())
+    for i in 0..payload.len() { out.push(payload[i]) }
+}
+
+priv fn deep_blocks_module(depth: u64) -> Vec<u8> {
+    let ops: Vec<u8> = []
+    ops.push(0u8)
+    for _ in 0..depth {
+        ops.push(0x02u8)
+        ops.push(0x40u8)
+    }
+    for _ in 0..depth { ops.push(0x0bu8) }
+    ops.push(0x0bu8)
+    let code_payload: Vec<u8> = []
+    push_uleb(mut code_payload, 1u64)
+    push_uleb(mut code_payload, ops.len())
+    for i in 0..ops.len() { code_payload.push(ops[i]) }
+    let out: Vec<u8> = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]
+    add_section(mut out, 1u8, [0x01, 0x60, 0x00, 0x00])
+    add_section(mut out, 3u8, [0x01, 0x00])
+    add_section(mut out, 10u8, code_payload.view_of())
+    out
+}
+
+priv fn stack_blow_module(count: u64) -> Vec<u8> {
+    let ops: Vec<u8> = []
+    ops.push(0u8)
+    for _ in 0..count {
+        ops.push(0x41u8)
+        ops.push(0x00u8)
+    }
+    ops.push(0x0bu8)
+    let code_payload: Vec<u8> = []
+    push_uleb(mut code_payload, 1u64)
+    push_uleb(mut code_payload, ops.len())
+    for i in 0..ops.len() { code_payload.push(ops[i]) }
+    let out: Vec<u8> = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]
+    add_section(mut out, 1u8, [0x01, 0x60, 0x00, 0x00])
+    add_section(mut out, 3u8, [0x01, 0x00])
+    add_section(mut out, 7u8, [0x01, 0x04, 0x6d, 0x61, 0x69, 0x6e, 0x00, 0x00])
+    add_section(mut out, 10u8, code_payload.view_of())
+    out
+}

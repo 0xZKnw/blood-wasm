@@ -1,0 +1,827 @@
+namespace wasm_tests
+
+// ---------------------------------------------------------------------------
+// Test WASM modules (assembled by a throwaway Python helper; all validated by Node)
+// ---------------------------------------------------------------------------
+priv const M_EMPTY: [u8; 8] = b"\x00asm\x01\x00\x00\x00"
+priv const BAD_MAGIC: [u8; 8] = b"\x00asx\x01\x00\x00\x00"
+priv const BAD_MAGIC2: [u8; 8] = b"notwasm!"
+priv const BAD_VERSION: [u8; 8] = b"\x00asm\x02\x00\x00\x00"
+priv const TRUNC_MAGIC: [u8; 4] = b"\x00asm"
+priv const TRUNC_HEADER: [u8; 6] = b"\x00asm\x01\x00"
+priv const TRUNC_SECTION: [u8; 13] = b"\x00asm\x01\x00\x00\x00\x01\x05\x01`\x00"
+priv const MISSING_CODE: [u8; 18] = b"\x00asm\x01\x00\x00\x00\x01\x04\x01`\x00\x00\x03\x02\x01\x00"
+priv const BAD_TYPEFORM: [u8; 14] = b"\x00asm\x01\x00\x00\x00\x01\x04\x01a\x00\x00"
+priv const BAD_SECTION_ID: [u8; 10] = b"\x00asm\x01\x00\x00\x00\x0d\x00"
+priv const BAD_LEB: [u8; 16] = b"\x00asm\x01\x00\x00\x00\x01\x06\x80\x80\x80\x80\x80\x00"
+priv const DUP_SECTION: [u8; 14] = b"\x00asm\x01\x00\x00\x00\x01\x01\x00\x01\x01\x00"
+priv const BAD_GLOBAL_INIT: [u8; 19] = b"\x00asm\x01\x00\x00\x00\x06\x09\x01\x7f\x01C\x00\x00\x80?\x0b"
+priv const M_UNSUPPORTED: [u8; 47] = b"\x00asm\x01\x00\x00\x00\x01\x05\x01`\x00\x01\x7f\x03\x02\x01\x00\x04\x04\x01p\x00\x01\x07\x07\x01\x03bad\x00\x00\x0a\x0b\x01\x09\x00A\x00%\x00\x1aA\x07\x0b"
+priv const M_START_TRAP: [u8; 28] = b"\x00asm\x01\x00\x00\x00\x01\x04\x01`\x00\x00\x03\x02\x01\x00\x08\x01\x00\x0a\x05\x01\x03\x00\x00\x0b"
+priv const M_ARITH: [u8; 1095] = b"\x00asm\x01\x00\x00\x00\x01*\x08`\x02\x7f\x7f\x01\x7f`\x02~~\x01~`\x01\x7f\x01\x7f`\x01~\x01~`\x00\x01\x7f`\x00\x01~`\x02~~\x01\x7f`\x01~\x01\x7f\x03@?\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x02\x02\x02\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x06\x06\x06\x06\x06\x06\x06\x06\x06\x06\x03\x03\x03\x07\x04\x04\x05\x05\x05\x07\xd8\x03?\x03add\x00\x00\x03sub\x00\x01\x03mul\x00\x02\x05div_s\x00\x03\x05div_u\x00\x04\x05rem_s\x00\x05\x05rem_u\x00\x06\x03and\x00\x07\x02or\x00\x08\x03xor\x00\x09\x03shl\x00\x0a\x05shr_s\x00\x0b\x05shr_u\x00\x0c\x04rotl\x00\x0d\x04rotr\x00\x0e\x02eq\x00\x0f\x02ne\x00\x10\x04lt_s\x00\x11\x04lt_u\x00\x12\x04gt_s\x00\x13\x04gt_u\x00\x14\x04le_s\x00\x15\x04le_u\x00\x16\x04ge_s\x00\x17\x04ge_u\x00\x18\x03clz\x00\x19\x03ctz\x00\x1a\x06popcnt\x00\x1b\x03eqz\x00\x1c\x04ladd\x00\x1d\x04lsub\x00\x1e\x04lmul\x00\x1f\x06ldiv_s\x00 \x06ldiv_u\x00!\x06lrem_s\x00\"\x06lrem_u\x00#\x04land\x00$\x03lor\x00%\x04lxor\x00&\x04lshl\x00'\x06lshr_s\x00(\x06lshr_u\x00)\x05lrotl\x00*\x05lrotr\x00+\x03leq\x00,\x03lne\x00-\x05llt_s\x00.\x05llt_u\x00/\x05lgt_s\x000\x05lgt_u\x001\x05lle_s\x002\x05lle_u\x003\x05lge_s\x004\x05lge_u\x005\x04lclz\x006\x04lctz\x007\x07lpopcnt\x008\x04leqz\x009\x07c_min32\x00:\x07c_big32\x00;\x07c_min64\x00<\x07c_max64\x00=\x07c_big64\x00>\x0a\xf3\x03?\x07\x00 \x00 \x01j\x0b\x07\x00 \x00 \x01k\x0b\x07\x00 \x00 \x01l\x0b\x07\x00 \x00 \x01m\x0b\x07\x00 \x00 \x01n\x0b\x07\x00 \x00 \x01o\x0b\x07\x00 \x00 \x01p\x0b\x07\x00 \x00 \x01q\x0b\x07\x00 \x00 \x01r\x0b\x07\x00 \x00 \x01s\x0b\x07\x00 \x00 \x01t\x0b\x07\x00 \x00 \x01u\x0b\x07\x00 \x00 \x01v\x0b\x07\x00 \x00 \x01w\x0b\x07\x00 \x00 \x01x\x0b\x07\x00 \x00 \x01F\x0b\x07\x00 \x00 \x01G\x0b\x07\x00 \x00 \x01H\x0b\x07\x00 \x00 \x01I\x0b\x07\x00 \x00 \x01J\x0b\x07\x00 \x00 \x01K\x0b\x07\x00 \x00 \x01L\x0b\x07\x00 \x00 \x01M\x0b\x07\x00 \x00 \x01N\x0b\x07\x00 \x00 \x01O\x0b\x05\x00 \x00g\x0b\x05\x00 \x00h\x0b\x05\x00 \x00i\x0b\x05\x00 \x00E\x0b\x07\x00 \x00 \x01|\x0b\x07\x00 \x00 \x01}\x0b\x07\x00 \x00 \x01~\x0b\x07\x00 \x00 \x01\x7f\x0b\x07\x00 \x00 \x01\x80\x0b\x07\x00 \x00 \x01\x81\x0b\x07\x00 \x00 \x01\x82\x0b\x07\x00 \x00 \x01\x83\x0b\x07\x00 \x00 \x01\x84\x0b\x07\x00 \x00 \x01\x85\x0b\x07\x00 \x00 \x01\x86\x0b\x07\x00 \x00 \x01\x87\x0b\x07\x00 \x00 \x01\x88\x0b\x07\x00 \x00 \x01\x89\x0b\x07\x00 \x00 \x01\x8a\x0b\x07\x00 \x00 \x01Q\x0b\x07\x00 \x00 \x01R\x0b\x07\x00 \x00 \x01S\x0b\x07\x00 \x00 \x01T\x0b\x07\x00 \x00 \x01U\x0b\x07\x00 \x00 \x01V\x0b\x07\x00 \x00 \x01W\x0b\x07\x00 \x00 \x01X\x0b\x07\x00 \x00 \x01Y\x0b\x07\x00 \x00 \x01Z\x0b\x05\x00 \x00y\x0b\x05\x00 \x00z\x0b\x05\x00 \x00{\x0b\x05\x00 \x00P\x0b\x08\x00A\x80\x80\x80\x80x\x0b\x08\x00A\xf8\xac\xd1\x91\x01\x0b\x0d\x00B\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7f\x0b\x04\x00B\x7f\x0b\x0c\x00B\xf0\xbd\xf3\xd5\x89\xcf\x95\x9a\x12\x0b"
+priv const M_FLOAT: [u8; 1643] = b"\x00asm\x01\x00\x00\x00\x01~\x19`\x02}}\x01}`\x02||\x01|`\x01}\x01}`\x01|\x01|`\x02}}\x01\x7f`\x02||\x01\x7f`\x01~\x01\x7f`\x01\x7f\x01~`\x01}\x01\x7f`\x01|\x01\x7f`\x01|\x01~`\x01}\x01~`\x01\x7f\x01}`\x01~\x01|`\x01}\x01|`\x01|\x01}`\x01\x7f\x01\x7f`\x01~\x01~`\x01~\x01}`\x01\x7f\x01|`\x01|\x01~`\x00\x01}`\x00\x01|`\x00\x01\x7f`\x00\x01~\x03SR\x00\x00\x00\x00\x00\x00\x00\x02\x02\x02\x02\x02\x02\x02\x01\x01\x01\x01\x01\x01\x01\x03\x03\x03\x03\x03\x03\x03\x04\x04\x04\x04\x04\x04\x05\x05\x05\x05\x05\x05\x06\x07\x07\x08\x08\x09\x09\x0b\x0b\x0a\x0a\x0c\x0c\x12\x12\x0f\x13\x13\x0d\x0d\x0e\x08\x14\x0c\x0d\x10\x10\x11\x11\x11\x08\x08\x09\x09\x0b\x0b\x0a\x0a\x15\x16\x17\x18\x07\xd2\x06R\x04fadd\x00\x00\x04fsub\x00\x01\x04fmul\x00\x02\x04fdiv\x00\x03\x04fmin\x00\x04\x04fmax\x00\x05\x09fcopysign\x00\x06\x04fabs\x00\x07\x04fneg\x00\x08\x05fceil\x00\x09\x06ffloor\x00\x0a\x06ftrunc\x00\x0b\x08fnearest\x00\x0c\x05fsqrt\x00\x0d\x04dadd\x00\x0e\x04dsub\x00\x0f\x04dmul\x00\x10\x04ddiv\x00\x11\x04dmin\x00\x12\x04dmax\x00\x13\x09dcopysign\x00\x14\x04dabs\x00\x15\x04dneg\x00\x16\x05dceil\x00\x17\x06dfloor\x00\x18\x06dtrunc\x00\x19\x08dnearest\x00\x1a\x05dsqrt\x00\x1b\x03feq\x00\x1c\x03fne\x00\x1d\x03flt\x00\x1e\x03fgt\x00\x1f\x03fle\x00 \x03fge\x00!\x03deq\x00\"\x03dne\x00#\x03dlt\x00$\x03dgt\x00%\x03dle\x00&\x03dge\x00'\x04wrap\x00(\x05ext_s\x00)\x05ext_u\x00*\x0btrunc_f32_s\x00+\x0btrunc_f32_u\x00,\x0btrunc_f64_s\x00-\x0btrunc_f64_u\x00.\x0dtrunc_l_f32_s\x00/\x0dtrunc_l_f32_u\x000\x0dtrunc_l_f64_s\x001\x0dtrunc_l_f64_u\x002\x0econv_f32_i32_s\x003\x0econv_f32_i32_u\x004\x0econv_f32_i64_s\x005\x0econv_f32_i64_u\x006\x0cconv_f32_f64\x007\x0econv_f64_i32_s\x008\x0econv_f64_i32_u\x009\x0econv_f64_i64_s\x00:\x0econv_f64_i64_u\x00;\x0cconv_f64_f32\x00<\x09reint_i32\x00=\x09reint_i64\x00>\x09reint_f32\x00?\x09reint_f64\x00@\x05sext8\x00A\x06sext16\x00B\x06lsext8\x00C\x07lsext16\x00D\x07lsext32\x00E\x09sat_f32_s\x00F\x09sat_f32_u\x00G\x09sat_f64_s\x00H\x09sat_f64_u\x00I\x0bsat_l_f32_s\x00J\x0bsat_l_f32_u\x00K\x0bsat_l_f64_s\x00L\x0bsat_l_f64_u\x00M\x06fconst\x00N\x06dconst\x00O\x0aiconst_neg\x00P\x0alconst_big\x00Q\x0a\xb6\x04R\x07\x00 \x00 \x01\x92\x0b\x07\x00 \x00 \x01\x93\x0b\x07\x00 \x00 \x01\x94\x0b\x07\x00 \x00 \x01\x95\x0b\x07\x00 \x00 \x01\x96\x0b\x07\x00 \x00 \x01\x97\x0b\x07\x00 \x00 \x01\x98\x0b\x05\x00 \x00\x8b\x0b\x05\x00 \x00\x8c\x0b\x05\x00 \x00\x8d\x0b\x05\x00 \x00\x8e\x0b\x05\x00 \x00\x8f\x0b\x05\x00 \x00\x90\x0b\x05\x00 \x00\x91\x0b\x07\x00 \x00 \x01\xa0\x0b\x07\x00 \x00 \x01\xa1\x0b\x07\x00 \x00 \x01\xa2\x0b\x07\x00 \x00 \x01\xa3\x0b\x07\x00 \x00 \x01\xa4\x0b\x07\x00 \x00 \x01\xa5\x0b\x07\x00 \x00 \x01\xa6\x0b\x05\x00 \x00\x99\x0b\x05\x00 \x00\x9a\x0b\x05\x00 \x00\x9b\x0b\x05\x00 \x00\x9c\x0b\x05\x00 \x00\x9d\x0b\x05\x00 \x00\x9e\x0b\x05\x00 \x00\x9f\x0b\x07\x00 \x00 \x01[\x0b\x07\x00 \x00 \x01\\\x0b\x07\x00 \x00 \x01]\x0b\x07\x00 \x00 \x01^\x0b\x07\x00 \x00 \x01_\x0b\x07\x00 \x00 \x01`\x0b\x07\x00 \x00 \x01a\x0b\x07\x00 \x00 \x01b\x0b\x07\x00 \x00 \x01c\x0b\x07\x00 \x00 \x01d\x0b\x07\x00 \x00 \x01e\x0b\x07\x00 \x00 \x01f\x0b\x05\x00 \x00\xa7\x0b\x05\x00 \x00\xac\x0b\x05\x00 \x00\xad\x0b\x05\x00 \x00\xa8\x0b\x05\x00 \x00\xa9\x0b\x05\x00 \x00\xaa\x0b\x05\x00 \x00\xab\x0b\x05\x00 \x00\xae\x0b\x05\x00 \x00\xaf\x0b\x05\x00 \x00\xb0\x0b\x05\x00 \x00\xb1\x0b\x05\x00 \x00\xb2\x0b\x05\x00 \x00\xb3\x0b\x05\x00 \x00\xb4\x0b\x05\x00 \x00\xb5\x0b\x05\x00 \x00\xb6\x0b\x05\x00 \x00\xb7\x0b\x05\x00 \x00\xb8\x0b\x05\x00 \x00\xb9\x0b\x05\x00 \x00\xba\x0b\x05\x00 \x00\xbb\x0b\x05\x00 \x00\xbc\x0b\x05\x00 \x00\xbd\x0b\x05\x00 \x00\xbe\x0b\x05\x00 \x00\xbf\x0b\x05\x00 \x00\xc0\x0b\x05\x00 \x00\xc1\x0b\x05\x00 \x00\xc2\x0b\x05\x00 \x00\xc3\x0b\x05\x00 \x00\xc4\x0b\x06\x00 \x00\xfc\x00\x0b\x06\x00 \x00\xfc\x01\x0b\x06\x00 \x00\xfc\x02\x0b\x06\x00 \x00\xfc\x03\x0b\x06\x00 \x00\xfc\x04\x0b\x06\x00 \x00\xfc\x05\x0b\x06\x00 \x00\xfc\x06\x0b\x06\x00 \x00\xfc\x07\x0b\x07\x00C\x00\x00`@\x0b\x0b\x00D\x00\x00\x00\x00\x00\x00\x02\xc0\x0b\x06\x00A\xc0\xbbx\x0b\x09\x00B\xb5\xf6\x93\xf0\x88\\\x0b"
+priv const M_CONTROL: [u8; 422] = b"\x00asm\x01\x00\x00\x00\x01\"\x06`\x01\x7f\x01\x7f`\x02\x7f\x7f\x01\x7f`\x02\x7f\x7f\x02\x7f\x7f`\x00\x02\x7f\x7f`\x00\x00`\x03\x7f\x7f\x7f\x01\x7f\x03\x0c\x0b\x00\x00\x00\x00\x01\x00\x02\x01\x03\x05\x00\x07l\x0b\x04fact\x00\x00\x06sum_to\x00\x01\x06abs_if\x00\x02\x04pick\x00\x03\x03gcd\x00\x04\x05early\x00\x05\x0bmulti_block\x00\x06\x09multi_sum\x00\x07\x04pair\x00\x08\x0bselect_demo\x00\x09\x0blocals_demo\x00\x0a\x0a\xfb\x01\x0b%\x01\x01\x7fA\x01!\x01\x02@\x03@ \x00E\x0d\x01 \x01 \x00l!\x01 \x00A\x01k!\x00\x0c\x00\x0b\x0b \x01\x0b+\x01\x02\x7fA\x01!\x01A\x00!\x02\x02@\x03@ \x01 \x00J\x0d\x01 \x02 \x01j!\x02 \x01A\x01j!\x01\x0c\x00\x0b\x0b \x02\x0b\x12\x00 \x00A\x00H\x04\x7fA\x00 \x00k\x05 \x00\x0b\x0b\x1a\x00\x02@\x02@\x02@ \x00\x0e\x02\x00\x01\x02\x0bA\x0a\x0f\x0bA\x14\x0f\x0bA\x1e\x0b\"\x01\x01\x7f\x02@\x03@ \x01E\x0d\x01 \x00 \x01p!\x02 \x01!\x00 \x02!\x01\x0c\x00\x0b\x0b \x00\x0b\x13\x00 \x00A\x0aJ\x04@A\xe4\x00\x0f\x0b \x00A\x02l\x0b\x15\x00 \x00 \x01\x02\x02 \x00 \x01j \x00 \x01k\x0c\x00\x0b\x0b\x09\x00 \x00 \x01\x10\x06j\x0b\x06\x00A\x07A\x09\x0b\x09\x00 \x00 \x01 \x02\x1b\x0b\x11\x00A\xe3\x00\x1aA2!\x00 \x00\"\x00 \x00j\x0b"
+priv const M_MEMORY: [u8; 615] = b"\x00asm\x01\x00\x00\x00\x013\x0a`\x01\x7f\x01\x7f`\x02\x7f\x7f\x00`\x02\x7f~\x00`\x01\x7f\x01~`\x02\x7f}\x00`\x01\x7f\x01}`\x02\x7f|\x00`\x01\x7f\x01|`\x00\x01\x7f`\x03\x7f\x7f\x7f\x00\x03\x19\x18\x00\x00\x00\x00\x00\x01\x01\x01\x03\x02\x03\x03\x03\x03\x00\x08\x00\x05\x04\x07\x06\x09\x09\x08\x05\x04\x01\x01\x01\x02\x07\x84\x02\x19\x06load8u\x00\x00\x06load8s\x00\x01\x07load16u\x00\x02\x07load16s\x00\x03\x06load32\x00\x04\x07store32\x00\x05\x06store8\x00\x06\x07store16\x00\x07\x06load64\x00\x08\x07store64\x00\x09\x0fload32_from64_s\x00\x0a\x0fload32_from64_u\x00\x0b\x07lload8s\x00\x0c\x08lload16s\x00\x0d\x0boffset_load\x00\x0e\x04size\x00\x0f\x04grow\x00\x10\x07f32load\x00\x11\x08f32store\x00\x12\x07f64load\x00\x13\x08f64store\x00\x14\x05mcopy\x00\x15\x05mfill\x00\x16\x09edge_load\x00\x17\x06memory\x02\x00\x0a\xd4\x01\x18\x07\x00 \x00-\x00\x00\x0b\x07\x00 \x00,\x00\x00\x0b\x07\x00 \x00/\x01\x00\x0b\x07\x00 \x00.\x01\x00\x0b\x07\x00 \x00(\x02\x00\x0b\x09\x00 \x00 \x016\x02\x00\x0b\x09\x00 \x00 \x01:\x00\x00\x0b\x09\x00 \x00 \x01;\x01\x00\x0b\x07\x00 \x00)\x03\x00\x0b\x09\x00 \x00 \x017\x03\x00\x0b\x07\x00 \x004\x02\x00\x0b\x07\x00 \x005\x02\x00\x0b\x07\x00 \x000\x00\x00\x0b\x07\x00 \x002\x01\x00\x0b\x07\x00 \x00(\x02\x04\x0b\x04\x00?\x00\x0b\x06\x00 \x00@\x00\x0b\x07\x00 \x00*\x02\x00\x0b\x09\x00 \x00 \x018\x02\x00\x0b\x07\x00 \x00+\x03\x00\x0b\x09\x00 \x00 \x019\x03\x00\x0b\x0c\x00 \x00 \x01 \x02\xfc\x0a\x00\x00\x0b\x0b\x00 \x00 \x01 \x02\xfc\x0b\x00\x0b\x09\x00A\xfc\xff\x03(\x02\x00\x0b\x0b)\x02\x00A\x10\x0b\x0dHello, WASM!\x0a\x00A\xc0\x00\x0b\x10\x80\x7f\xfe\xffxV4\x12\xff\xff\xff\xff\xff\xff\xff\xff"
+priv const M_GLOBAL: [u8; 135] = b"\x00asm\x01\x00\x00\x00\x01\x11\x04`\x00\x01\x7f`\x00\x01~`\x01~\x00`\x00\x01|\x03\x06\x05\x00\x01\x01\x02\x03\x06\x17\x03\x7f\x00A*\x0b~\x01B{\x0b|\x00D\x00\x00\x00\x00\x00\x00\x04@\x0b\x07$\x05\x04get0\x00\x00\x04get1\x00\x01\x04inc1\x00\x02\x04set1\x00\x03\x04get2\x00\x04\x0a#\x05\x04\x00#\x00\x0b\x04\x00#\x01\x0b\x0b\x00#\x01B\x01|$\x01#\x01\x0b\x06\x00 \x00$\x01\x0b\x04\x00#\x02\x0b"
+priv const M_IMPORT: [u8; 185] = b"\x00asm\x01\x00\x00\x00\x01\x09\x02`\x02\x7f\x7f\x00`\x00\x00\x02\x18\x02\x03env\x03log\x00\x00\x03env\x06notify\x00\x00\x03\x05\x04\x00\x00\x01\x01\x05\x03\x01\x00\x01\x07*\x05\x03say\x00\x02\x06notify\x00\x03\x04both\x00\x04\x07bad_log\x00\x05\x06memory\x02\x00\x0a1\x04\x08\x00 \x00 \x01\x10\x00\x0b\x08\x00 \x00 \x01\x10\x01\x0b\x14\x00A\x00A\x06\x10\x00A\x08A\x06\x10\x00A\x00A\x06\x10\x01\x0b\x08\x00A\x14A\x03\x10\x00\x0b\x0b\x1f\x03\x00A\x00\x0b\x06hello \x00A\x08\x0b\x06w\xc3\xb6rld\x00A\x14\x0b\x03A\xffB"
+priv const IMP_WRONG_NAME: [u8; 31] = b"\x00asm\x01\x00\x00\x00\x01\x06\x01`\x02\x7f\x7f\x00\x02\x0d\x01\x03env\x05print\x00\x00"
+priv const IMP_WRONG_MODULE: [u8; 30] = b"\x00asm\x01\x00\x00\x00\x01\x06\x01`\x02\x7f\x7f\x00\x02\x0c\x01\x04wasi\x03log\x00\x00"
+priv const IMP_WRONG_SIG: [u8; 28] = b"\x00asm\x01\x00\x00\x00\x01\x05\x01`\x01\x7f\x00\x02\x0b\x01\x03env\x03log\x00\x00"
+priv const IMP_MEMORY: [u8; 25] = b"\x00asm\x01\x00\x00\x00\x02\x0f\x01\x03env\x06memory\x02\x00\x01"
+priv const IMP_GLOBAL: [u8; 20] = b"\x00asm\x01\x00\x00\x00\x02\x0a\x01\x03env\x01g\x03\x7f\x00"
+priv const IMP_TABLE: [u8; 21] = b"\x00asm\x01\x00\x00\x00\x02\x0b\x01\x03env\x01t\x01p\x00\x01"
+priv const M_REC: [u8; 143] = b"\x00asm\x01\x00\x00\x00\x01\x06\x01`\x01\x7f\x01\x7f\x03\x05\x04\x00\x00\x00\x00\x07\x1a\x04\x03fib\x00\x00\x03rec\x00\x01\x04even\x00\x02\x03odd\x00\x03\x0aZ\x04\x1c\x00 \x00A\x02H\x04\x7f \x00\x05 \x00A\x01k\x10\x00 \x00A\x02k\x10\x00j\x0b\x0b\x15\x00 \x00E\x04\x7fA\x00\x05 \x00A\x01k\x10\x01A\x01j\x0b\x0b\x12\x00 \x00E\x04\x7fA\x01\x05 \x00A\x01k\x10\x03\x0b\x0b\x12\x00 \x00E\x04\x7fA\x00\x05 \x00A\x01k\x10\x02\x0b\x0b"
+priv const M_TRAPS: [u8; 117] = b"\x00asm\x01\x00\x00\x00\x01\x08\x02`\x00\x00`\x00\x01\x7f\x03\x06\x05\x00\x01\x01\x01\x01\x05\x03\x01\x00\x01\x07'\x05\x04boom\x00\x00\x03oob\x00\x01\x07oob_off\x00\x02\x03neg\x00\x03\x06inside\x00\x04\x0a+\x05\x03\x00\x00\x0b\x09\x00A\x80\x80\x04(\x02\x00\x0b\x09\x00A\xfa\xff\x03(\x02\x0a\x0b\x07\x00A\x7f-\x00\x00\x0b\x09\x00A\xfc\xff\x03(\x02\x00\x0b"
+priv const M_UNDERFLOW: [u8; 41] = b"\x00asm\x01\x00\x00\x00\x01\x05\x01`\x00\x01\x7f\x03\x02\x01\x00\x07\x0d\x01\x09underflow\x00\x00\x0a\x05\x01\x03\x00j\x0b"
+priv const M_NOMEM: [u8; 73] = b"\x00asm\x01\x00\x00\x00\x01\x0a\x02`\x00\x01\x7f`\x01\x7f\x01\x7f\x03\x04\x03\x00\x01\x00\x07\x16\x03\x04size\x00\x00\x04grow\x00\x01\x04load\x00\x02\x0a\x15\x03\x04\x00?\x00\x0b\x06\x00 \x00@\x00\x0b\x07\x00A\x00(\x02\x00\x0b"
+priv const M_FUEL: [u8; 60] = b"\x00asm\x01\x00\x00\x00\x01\x08\x02`\x00\x00`\x00\x01\x7f\x03\x03\x02\x00\x01\x07\x10\x02\x04spin\x00\x00\x05cheap\x00\x01\x0a\x11\x02\x07\x00\x03@\x0c\x00\x0b\x0b\x07\x00A\x01A\x02j\x0b"
+priv const M_TABLE: [u8; 119] = b"\x00asm\x01\x00\x00\x00\x01\x0a\x02`\x01\x7f\x01\x7f`\x00\x01\x7f\x03\x05\x04\x01\x01\x00\x00\x04\x04\x01p\x00\x03\x07)\x04\x03one\x00\x00\x03two\x00\x01\x08dispatch\x00\x02\x0edispatch_wrong\x00\x03\x09\x08\x01\x00A\x00\x0b\x02\x00\x01\x0a\x1f\x04\x05\x00A\xef\x00\x0b\x05\x00A\xde\x01\x0b\x07\x00 \x00\x11\x01\x00\x0b\x09\x00A\x00 \x00\x11\x00\x00\x0b"
+priv const M_START: [u8; 59] = b"\x00asm\x01\x00\x00\x00\x01\x08\x02`\x00\x00`\x00\x01\x7f\x03\x03\x02\x00\x01\x06\x06\x01\x7f\x01A\x00\x0b\x07\x07\x01\x03get\x00\x01\x08\x01\x00\x0a\x0e\x02\x07\x00A\xfb\x00$\x00\x0b\x04\x00#\x00\x0b"
+priv const M_DATA_OOB: [u8; 33] = b"\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x0b\x12\x01\x00A\xfa\xff\x03\x0b\x0a0123456789"
+priv const M_ELEM_OOB: [u8; 42] = b"\x00asm\x01\x00\x00\x00\x01\x05\x01`\x00\x01\x7f\x03\x02\x01\x00\x04\x04\x01p\x00\x01\x09\x07\x01\x00A\x01\x0b\x01\x00\x0a\x06\x01\x04\x00A\x00\x0b"
+priv const M_DATA_PASSIVE: [u8; 67] = b"\x00asm\x01\x00\x00\x00\x01\x06\x01`\x01\x7f\x01\x7f\x03\x02\x01\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06load32\x00\x00\x0a\x09\x01\x07\x00 \x00(\x02\x00\x0b\x0b\x11\x02\x01\x07ignored\x00A\x04\x0b\x02ok"
+priv const DEMO_WASM: [u8; 140] = b"\x00asm\x01\x00\x00\x00\x01\x07\x01`\x02\x7f\x7f\x01~\x03\x02\x01\x00\x05\x03\x01\x00\x04\x07\x16\x02\x06memory\x02\x00\x09transform\x00\x00\x0aX\x01V\x02\x01\x7f\x01\x7f\x02@\x03@ \x02 \x01O\x0d\x01 \x00 \x02j-\x00\x00!\x03 \x03A\xe1\x00O\x04@ \x03A\xfa\x00M\x04@ \x03A k!\x03\x0b\x0bA\x80\x80\x08 \x02j \x03:\x00\x00 \x02A\x01j!\x02\x0c\x00\x0b\x0bB\x80\x80\x08B \x86 \x01\xad\x84\x0b"
+
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn pi(x: i32) -> u64 { wasm.pack_i32(x) }
+priv fn pf(x: f32) -> u64 { wasm.pack_f32(x) }
+priv fn pd(x: f64) -> u64 { wasm.pack_f64(x) }
+priv fn u_i32(v: u64) -> i32 { wasm.unpack_i32(v) }
+priv fn u_f32(v: u64) -> f32 { wasm.unpack_f32(v) }
+priv fn u_f64(v: u64) -> f64 { wasm.unpack_f64(v) }
+
+priv fn load_err_kind(bytes: [u8]) -> Option<wasm.ErrorKind> {
+    try {
+        let _ = wasm.load(bytes)?
+        .None
+    } catch { e => .Some(e.kind) }
+}
+
+priv fn inst_err_kind(bytes: [u8]) -> Option<wasm.ErrorKind> {
+    try {
+        let m = wasm.load(bytes)?
+        let _ = wasm.instantiate(m)?
+        .None
+    } catch { e => .Some(e.kind) }
+}
+
+priv fn boot(bytes: [u8]) -> wasm.Instance fails { wasm.Error } {
+    let m = wasm.load(bytes)?
+    wasm.instantiate(m)?
+}
+
+priv fn trap_of(mut inst: wasm.Instance, name: str, args: [u64]) -> Option<wasm.Trap> {
+    try {
+        let _ = inst.call(name, args)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn ok_call(mut inst: wasm.Instance, name: str, args: [u64]) -> u64 {
+    let r: Option<u64> = try { inst.call(name, args)? } catch { wasm.Trap.Unreachable | wasm.Trap.OutOfBounds | wasm.Trap.DivByZero | wasm.Trap.IntegerOverflow | wasm.Trap.InvalidConversion | wasm.Trap.CallStack | wasm.Trap.Undefined | wasm.Trap.TypeMismatch | wasm.Trap.NoMemory | wasm.Trap.BadFunction | wasm.Trap.BadIndirectCall | wasm.Trap.Fuel | wasm.Trap.StackUnderflow | wasm.Trap.Unsupported => .None }
+    r ?? 0u64
+}
+
+priv fn call2_i32(mut inst: wasm.Instance, name: str, a: i32, b: i32) -> i32 {
+    u_i32(ok_call(mut inst, name, [pi(a), pi(b)]))
+}
+
+priv fn call1_i32(mut inst: wasm.Instance, name: str, a: i32) -> i32 {
+    u_i32(ok_call(mut inst, name, [pi(a)]))
+}
+
+priv fn call0_i32(mut inst: wasm.Instance, name: str) -> i32 {
+    u_i32(ok_call(mut inst, name, []))
+}
+
+priv fn call2_i64(mut inst: wasm.Instance, name: str, a: i64, b: i64) -> i64 {
+    ok_call(mut inst, name, [a.to_u64(), b.to_u64()]).to_i64()
+}
+
+priv fn call1_i64(mut inst: wasm.Instance, name: str, a: i64) -> i64 {
+    ok_call(mut inst, name, [a.to_u64()]).to_i64()
+}
+
+priv fn call0_i64(mut inst: wasm.Instance, name: str) -> i64 {
+    ok_call(mut inst, name, []).to_i64()
+}
+
+priv fn cmp64(mut inst: wasm.Instance, name: str, a: i64, b: i64) -> i32 {
+    u_i32(ok_call(mut inst, name, [a.to_u64(), b.to_u64()]))
+}
+
+priv fn call2_f32(mut inst: wasm.Instance, name: str, a: f32, b: f32) -> u64 {
+    ok_call(mut inst, name, [pf(a), pf(b)])
+}
+
+priv fn call1_f32(mut inst: wasm.Instance, name: str, a: f32) -> u64 {
+    ok_call(mut inst, name, [pf(a)])
+}
+
+priv fn call2_f64(mut inst: wasm.Instance, name: str, a: f64, b: f64) -> u64 {
+    ok_call(mut inst, name, [pd(a), pd(b)])
+}
+
+priv fn call1_f64(mut inst: wasm.Instance, name: str, a: f64) -> u64 {
+    ok_call(mut inst, name, [pd(a)])
+}
+
+priv fn cmp_f32(mut inst: wasm.Instance, name: str, a: f32, b: f32) -> i32 {
+    u_i32(call2_f32(mut inst, name, a, b))
+}
+
+priv fn cmp_f64(mut inst: wasm.Instance, name: str, a: f64, b: f64) -> i32 {
+    u_i32(call2_f64(mut inst, name, a, b))
+}
+
+// ---------------------------------------------------------------------------
+// Decoding and load errors
+// ---------------------------------------------------------------------------
+
+test "load rejects malformed binaries with typed errors" {
+    assert load_err_kind(BAD_MAGIC) == .Some(.BadMagic)
+    assert load_err_kind(BAD_MAGIC2) == .Some(.BadMagic)
+    assert load_err_kind(BAD_VERSION) == .Some(.BadVersion)
+    assert load_err_kind(TRUNC_MAGIC) == .Some(.Truncated)
+    assert load_err_kind(TRUNC_HEADER) == .Some(.Truncated)
+    assert load_err_kind(TRUNC_SECTION) == .Some(.Truncated)
+    assert load_err_kind(MISSING_CODE) == .Some(.Malformed)
+    assert load_err_kind(BAD_TYPEFORM) == .Some(.Malformed)
+    assert load_err_kind(BAD_SECTION_ID) == .Some(.Unsupported)
+    assert load_err_kind(BAD_LEB) == .Some(.Malformed)
+    assert load_err_kind(DUP_SECTION) == .Some(.Malformed)
+    assert load_err_kind(BAD_GLOBAL_INIT) == .Some(.Malformed)
+    // Bad imports load fine and are refused at instantiation instead.
+    assert load_err_kind(IMP_WRONG_NAME) is .None
+    // The Error type implements std.Show and reports kind, offset and message.
+    let shown = try {
+        let _ = wasm.load(BAD_MAGIC)?
+        ""
+    } catch { err => std.text.show(err) }
+    assert shown.contains("BadMagic")
+    assert shown.contains("at byte 0")
+    assert shown.contains("magic")
+}
+
+test "empty module loads, instantiates and has no memory or exports" {
+    let inst = boot(M_EMPTY)?
+    assert inst.memory_len() == 0u64
+    assert !inst.has_memory()
+    assert inst.logs() == "" && inst.notifications() == ""
+    assert inst.memory_write(0, [1, 2]) == false
+    let r = inst.memory_read(0, 4)
+    assert r.len() == 0u64
+    assert trap_of(mut inst, "nope", []) == .Some(.Undefined)
+    assert inst.fuel_left() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// i32 / i64 operators
+// ---------------------------------------------------------------------------
+
+test "i32 arithmetic, bitwise, shifts and comparisons" {
+    let inst = boot(M_ARITH)?
+    let min32: i32 = 0x8000_0000u32.to_i32()
+    let max32: i32 = 0x7fff_ffffi32
+    // wrapping arithmetic
+    assert call2_i32(mut inst, "add", max32, 1) == min32
+    assert call2_i32(mut inst, "sub", 0, 1) == -1
+    assert call2_i32(mut inst, "mul", 65536, 65536) == 0
+    assert call2_i32(mut inst, "mul", 1000, 1000) == 1000000
+    assert call2_i32(mut inst, "mul", -3, 7) == -21
+    // division and remainder
+    assert call2_i32(mut inst, "div_s", 7, -2) == -3
+    assert call2_i32(mut inst, "div_s", -7, 2) == -3
+    assert call2_i32(mut inst, "div_s", min32, 2) == -1073741824
+    assert call2_i32(mut inst, "div_u", -1, 2) == max32
+    assert call2_i32(mut inst, "rem_s", -7, 2) == -1
+    assert call2_i32(mut inst, "rem_s", 7, -2) == 1
+    assert call2_i32(mut inst, "rem_u", -1, 10) == 5
+    assert call2_i32(mut inst, "rem_s", min32, -1) == 0
+    assert trap_of(mut inst, "div_s", [pi(min32), pi(-1)]) == .Some(.IntegerOverflow)
+    assert trap_of(mut inst, "div_s", [pi(1), pi(0)]) == .Some(.DivByZero)
+    assert trap_of(mut inst, "div_u", [pi(1), pi(0)]) == .Some(.DivByZero)
+    assert trap_of(mut inst, "rem_s", [pi(1), pi(0)]) == .Some(.DivByZero)
+    assert trap_of(mut inst, "rem_u", [pi(1), pi(0)]) == .Some(.DivByZero)
+    // bitwise and shifts
+    assert call2_i32(mut inst, "and", 0xf0f0, 0x0ff0) == 0x00f0
+    assert call2_i32(mut inst, "or", 0xf0f0, 0x0ff0) == 0xfff0
+    assert call2_i32(mut inst, "xor", 0xf0f0, 0x0ff0) == 0xff00
+    assert call2_i32(mut inst, "shl", 1, 33) == 2
+    assert call2_i32(mut inst, "shl", -1, 1) == -2
+    assert call2_i32(mut inst, "shr_s", -8, 1) == -4
+    assert call2_i32(mut inst, "shr_s", -1, 40) == -1
+    assert call2_i32(mut inst, "shr_u", -8, 1) == 2147483644
+    assert call2_i32(mut inst, "rotl", 0x12345678, 8) == 0x34567812
+    assert call2_i32(mut inst, "rotr", 0x12345678, 8) == 0x78123456
+    assert call2_i32(mut inst, "rotl", 0x12345678, 32) == 0x12345678
+    assert call2_i32(mut inst, "rotr", 0x12345678, 0) == 0x12345678
+    // unary
+    assert call1_i32(mut inst, "clz", 1) == 31
+    assert call1_i32(mut inst, "clz", 0) == 32
+    assert call1_i32(mut inst, "clz", -1) == 0
+    assert call1_i32(mut inst, "ctz", min32) == 31
+    assert call1_i32(mut inst, "ctz", 0) == 32
+    assert call1_i32(mut inst, "popcnt", -1) == 32
+    assert call1_i32(mut inst, "popcnt", 0x0f0f) == 8
+    assert call1_i32(mut inst, "eqz", 0) == 1
+    assert call1_i32(mut inst, "eqz", 5) == 0
+    // comparisons
+    assert call2_i32(mut inst, "eq", 5, 5) == 1 && call2_i32(mut inst, "eq", 5, 6) == 0
+    assert call2_i32(mut inst, "ne", 5, 6) == 1 && call2_i32(mut inst, "ne", 5, 5) == 0
+    assert call2_i32(mut inst, "lt_s", -1, 1) == 1 && call2_i32(mut inst, "lt_s", 1, -1) == 0
+    assert call2_i32(mut inst, "lt_u", -1, 1) == 0 && call2_i32(mut inst, "lt_u", 1, -1) == 1
+    assert call2_i32(mut inst, "gt_s", 1, -1) == 1 && call2_i32(mut inst, "gt_u", -1, 1) == 1
+    assert call2_i32(mut inst, "le_s", -1, -1) == 1 && call2_i32(mut inst, "le_u", 0, -1) == 1
+    assert call2_i32(mut inst, "le_u", -1, 0) == 0
+    assert call2_i32(mut inst, "ge_s", -1, -1) == 1 && call2_i32(mut inst, "ge_s", -2, -1) == 0
+    assert call2_i32(mut inst, "ge_u", -1, 0) == 1 && call2_i32(mut inst, "ge_u", 0, -1) == 0
+    // constants
+    assert call0_i32(mut inst, "c_min32") == min32
+    assert call0_i32(mut inst, "c_big32") == 0x12345678
+}
+
+test "i64 arithmetic, bitwise, shifts and comparisons" {
+    let inst = boot(M_ARITH)?
+    let min64: i64 = 0x8000_0000_0000_0000u64.to_i64()
+    let max64: i64 = 0x7fff_ffff_ffff_ffffi64
+    assert call2_i64(mut inst, "ladd", max64, 1) == min64
+    assert call2_i64(mut inst, "lsub", 0, 1) == -1
+    assert call2_i64(mut inst, "lmul", 4294967296, 4294967296) == 0
+    assert call2_i64(mut inst, "lmul", 100000, 100000) == 10000000000
+    assert call2_i64(mut inst, "ldiv_s", -7, 2) == -3
+    assert call2_i64(mut inst, "ldiv_u", -1, 2) == max64
+    assert call2_i64(mut inst, "lrem_s", -7, 2) == -1
+    assert call2_i64(mut inst, "lrem_u", -1, 10) == 5
+    assert call2_i64(mut inst, "lrem_s", min64, -1) == 0
+    assert trap_of(mut inst, "ldiv_s", [min64.to_u64(), (-1i64).to_u64()]) == .Some(.IntegerOverflow)
+    assert trap_of(mut inst, "ldiv_s", [1u64, 0u64]) == .Some(.DivByZero)
+    assert trap_of(mut inst, "ldiv_u", [1u64, 0u64]) == .Some(.DivByZero)
+    assert trap_of(mut inst, "lrem_s", [1u64, 0u64]) == .Some(.DivByZero)
+    assert trap_of(mut inst, "lrem_u", [1u64, 0u64]) == .Some(.DivByZero)
+    assert call2_i64(mut inst, "land", 0xf0f0, 0x0ff0) == 0x00f0
+    assert call2_i64(mut inst, "lor", 0xf0f0, 0x0ff0) == 0xfff0
+    assert call2_i64(mut inst, "lxor", 0xf0f0, 0x0ff0) == 0xff00
+    assert call2_i64(mut inst, "lshl", 1, 65) == 2
+    assert call2_i64(mut inst, "lshl", -1, 1) == -2
+    assert call2_i64(mut inst, "lshr_s", -8, 1) == -4
+    assert call2_i64(mut inst, "lshr_u", -8, 1) == 9223372036854775804
+    assert ok_call(mut inst, "lrotl", [0x0123456789abcdefu64, 8u64]) == 0x23456789abcdef01u64
+    assert ok_call(mut inst, "lrotr", [0x0123456789abcdefu64, 8u64]) == 0xef0123456789abcdu64
+    assert call2_i64(mut inst, "lrotl", 0x0123456789abcdef, 64) == 0x0123456789abcdef
+    assert call1_i64(mut inst, "lclz", 1) == 63
+    assert call1_i64(mut inst, "lctz", min64) == 63
+    assert call1_i64(mut inst, "lpopcnt", -1) == 64
+    assert u_i32(ok_call(mut inst, "leqz", [0u64])) == 1
+    assert u_i32(ok_call(mut inst, "leqz", [1u64])) == 0
+    assert call2_i32(mut inst, "leq", 5, 5) == 1 && call2_i32(mut inst, "leq", 5, 4) == 0
+    assert call2_i32(mut inst, "lne", 5, 4) == 1 && call2_i32(mut inst, "lne", 5, 5) == 0
+    assert cmp64(mut inst, "llt_s", -1, 1) == 1 && cmp64(mut inst, "llt_s", 1, -1) == 0
+    assert cmp64(mut inst, "llt_u", -1, 1) == 0 && cmp64(mut inst, "llt_u", 1, -1) == 1
+    assert cmp64(mut inst, "lgt_s", 1, -1) == 1 && cmp64(mut inst, "lgt_u", -1, 1) == 1
+    assert cmp64(mut inst, "lle_s", -1, -1) == 1 && cmp64(mut inst, "lle_u", 0, -1) == 1
+    assert cmp64(mut inst, "lge_s", -1, -1) == 1 && cmp64(mut inst, "lge_u", -1, 0) == 1
+    assert call0_i64(mut inst, "c_min64") == min64
+    assert call0_i64(mut inst, "c_max64") == -1
+    assert call0_i64(mut inst, "c_big64") == 0x123456789abcdef0
+}
+
+// ---------------------------------------------------------------------------
+// Floating point
+// ---------------------------------------------------------------------------
+
+test "f32 and f64 arithmetic follow IEEE semantics" {
+    let inst = boot(M_FLOAT)?
+    // f32 binary
+    assert call2_f32(mut inst, "fadd", 1.5, 2.25) == pf(3.75)
+    assert call2_f32(mut inst, "fsub", 1.5, 2.25) == pf(-0.75)
+    assert call2_f32(mut inst, "fmul", 2.5, 4.0) == pf(10.0)
+    assert call2_f32(mut inst, "fdiv", 1.0, 4.0) == pf(0.25)
+    assert call2_f32(mut inst, "fdiv", 1.0, 0.0) == pf(std.f32.INFINITY)
+    assert call2_f32(mut inst, "fdiv", -1.0, 0.0) == pf(std.f32.NEG_INFINITY)
+    assert std.f32.is_nan(u_f32(call2_f32(mut inst, "fdiv", 0.0, 0.0)))
+    assert call2_f32(mut inst, "fmin", 1.0, 2.0) == pf(1.0)
+    assert call2_f32(mut inst, "fmax", 1.0, 2.0) == pf(2.0)
+    assert std.f32.is_nan(u_f32(call2_f32(mut inst, "fmin", std.f32.NAN, 1.0)))
+    assert std.f32.is_nan(u_f32(call2_f32(mut inst, "fmax", 1.0, std.f32.NAN)))
+    assert call2_f32(mut inst, "fmin", -0.0, 0.0) == pf(-0.0)
+    assert call2_f32(mut inst, "fmax", -0.0, 0.0) == pf(0.0)
+    assert call2_f32(mut inst, "fcopysign", 3.0, -1.0) == pf(-3.0)
+    assert call2_f32(mut inst, "fcopysign", -3.0, 1.0) == pf(3.0)
+    // f32 unary
+    assert call1_f32(mut inst, "fabs", -2.5) == pf(2.5)
+    assert call1_f32(mut inst, "fneg", 2.5) == pf(-2.5)
+    assert call1_f32(mut inst, "fneg", -0.0) == pf(0.0)
+    assert call1_f32(mut inst, "fceil", 1.2) == pf(2.0)
+    assert call1_f32(mut inst, "fceil", -1.2) == pf(-1.0)
+    assert call1_f32(mut inst, "ffloor", 1.8) == pf(1.0)
+    assert call1_f32(mut inst, "ffloor", -1.2) == pf(-2.0)
+    assert call1_f32(mut inst, "ftrunc", -1.9) == pf(-1.0)
+    assert call1_f32(mut inst, "fnearest", 2.5) == pf(2.0)
+    assert call1_f32(mut inst, "fnearest", 3.5) == pf(4.0)
+    assert call1_f32(mut inst, "fnearest", -2.5) == pf(-2.0)
+    assert call1_f32(mut inst, "fsqrt", 9.0) == pf(3.0)
+    assert std.f32.is_nan(u_f32(call1_f32(mut inst, "fsqrt", -1.0)))
+    // f64
+    assert call2_f64(mut inst, "dadd", 0.1, 0.2) == pd(0.30000000000000004)
+    assert call2_f64(mut inst, "dsub", 1.5, 2.25) == pd(-0.75)
+    assert call2_f64(mut inst, "dmul", 2.5, 4.0) == pd(10.0)
+    assert call2_f64(mut inst, "ddiv", 1.0, 3.0) == pd(0.3333333333333333)
+    assert call2_f64(mut inst, "ddiv", 1.0, 0.0) == pd(std.f64.INFINITY)
+    assert call2_f64(mut inst, "ddiv", -1.0, 0.0) == pd(std.f64.NEG_INFINITY)
+    assert std.f64.is_nan(u_f64(call2_f64(mut inst, "ddiv", 0.0, 0.0)))
+    assert call2_f64(mut inst, "dmin", -0.0, 0.0) == pd(-0.0)
+    assert call2_f64(mut inst, "dmax", -0.0, 0.0) == pd(0.0)
+    assert std.f64.is_nan(u_f64(call2_f64(mut inst, "dmax", std.f64.NAN, 1.0)))
+    assert call2_f64(mut inst, "dcopysign", 1.0, -2.0) == pd(-1.0)
+    assert call1_f64(mut inst, "dabs", -4.5) == pd(4.5)
+    assert call1_f64(mut inst, "dneg", 4.5) == pd(-4.5)
+    assert call1_f64(mut inst, "dceil", 1.1) == pd(2.0)
+    assert call1_f64(mut inst, "dfloor", -1.1) == pd(-2.0)
+    assert call1_f64(mut inst, "dtrunc", 2.9) == pd(2.0)
+    assert call1_f64(mut inst, "dnearest", 2.5) == pd(2.0)
+    assert call1_f64(mut inst, "dnearest", -3.5) == pd(-4.0)
+    assert call1_f64(mut inst, "dsqrt", 16.0) == pd(4.0)
+    // f32 comparisons
+    assert cmp_f32(mut inst, "feq", 1.0, 1.0) == 1
+    assert cmp_f32(mut inst, "feq", 0.0, -0.0) == 1
+    assert cmp_f32(mut inst, "feq", 1.0, 2.0) == 0
+    assert cmp_f32(mut inst, "fne", 1.0, 2.0) == 1
+    assert cmp_f32(mut inst, "flt", 1.0, 2.0) == 1 && cmp_f32(mut inst, "flt", 2.0, 1.0) == 0
+    assert cmp_f32(mut inst, "fgt", 2.0, 1.0) == 1
+    assert cmp_f32(mut inst, "fle", 2.0, 2.0) == 1 && cmp_f32(mut inst, "fge", 2.0, 2.0) == 1
+    assert cmp_f32(mut inst, "feq", std.f32.NAN, std.f32.NAN) == 0
+    assert cmp_f32(mut inst, "fne", std.f32.NAN, std.f32.NAN) == 1
+    assert cmp_f32(mut inst, "flt", std.f32.NAN, 1.0) == 0
+    assert cmp_f32(mut inst, "fgt", std.f32.NAN, 1.0) == 0
+    assert cmp_f32(mut inst, "fle", std.f32.NAN, 1.0) == 0
+    // f64 comparisons
+    assert cmp_f64(mut inst, "deq", 1.0, 1.0) == 1 && cmp_f64(mut inst, "deq", 0.0, -0.0) == 1
+    assert cmp_f64(mut inst, "dne", 1.0, 2.0) == 1
+    assert cmp_f64(mut inst, "dlt", 1.0, 2.0) == 1
+    assert cmp_f64(mut inst, "dgt", 2.0, 1.0) == 1
+    assert cmp_f64(mut inst, "dle", 2.0, 2.0) == 1 && cmp_f64(mut inst, "dge", 2.0, 2.0) == 1
+    assert cmp_f64(mut inst, "deq", std.f64.NAN, std.f64.NAN) == 0
+    assert cmp_f64(mut inst, "dne", std.f64.NAN, std.f64.NAN) == 1
+    assert cmp_f64(mut inst, "dlt", std.f64.NAN, 1.0) == 0
+    // constants
+    assert ok_call(mut inst, "fconst", []) == pf(3.5)
+    assert ok_call(mut inst, "dconst", []) == pd(-2.25)
+    assert call0_i32(mut inst, "iconst_neg") == -123456
+    assert call0_i64(mut inst, "lconst_big") == -1234567890123
+}
+
+
+test "numeric conversions, reinterpretation and sign extension" {
+    let inst = boot(M_FLOAT)?
+    let min32: i32 = 0x8000_0000u32.to_i32()
+    let min64: i64 = 0x8000_0000_0000_0000u64.to_i64()
+    let max64: i64 = 0x7fff_ffff_ffff_ffffi64
+    let min64u: u64 = 0x8000_0000_0000_0000u64
+    // wrap / extend
+    assert ok_call(mut inst, "wrap", [0x0000_0001_0000_0005u64]) == 5u64
+    assert ok_call(mut inst, "wrap", [0xffff_ffff_ffff_ffffu64]) == 0xffff_ffffu64
+    assert ok_call(mut inst, "ext_s", [pi(-1)]) == 0xffff_ffff_ffff_ffffu64
+    assert ok_call(mut inst, "ext_s", [pi(min32)]) == 0xffff_ffff_8000_0000u64
+    assert ok_call(mut inst, "ext_u", [pi(-1)]) == 0xffff_ffffu64
+    assert ok_call(mut inst, "ext_u", [pi(min32)]) == 0x8000_0000u64
+    // trapping float -> int truncations
+    assert u_i32(call1_f32(mut inst, "trunc_f32_s", -3.9)) == -3
+    assert call1_f32(mut inst, "trunc_f32_s", 2147483520.0) == pi(2147483520)
+    assert u_i32(call1_f32(mut inst, "trunc_f32_s", -2147483648.0)) == min32
+    assert trap_of(mut inst, "trunc_f32_s", [pf(2147483648.0)]) == .Some(.InvalidConversion)
+    assert trap_of(mut inst, "trunc_f32_s", [pf(-2147483904.0)]) == .Some(.InvalidConversion)
+    assert trap_of(mut inst, "trunc_f32_s", [pf(std.f32.NAN)]) == .Some(.InvalidConversion)
+    assert call1_f32(mut inst, "trunc_f32_u", 4294967040.0) == 0xffff_ff00u64
+    assert call1_f32(mut inst, "trunc_f32_u", -0.5) == 0u64
+    assert trap_of(mut inst, "trunc_f32_u", [pf(4294967296.0)]) == .Some(.InvalidConversion)
+    assert trap_of(mut inst, "trunc_f32_u", [pf(-1.0)]) == .Some(.InvalidConversion)
+    assert u_i32(call1_f64(mut inst, "trunc_f64_s", 2147483647.9)) == 2147483647
+    assert u_i32(call1_f64(mut inst, "trunc_f64_s", -2147483648.9)) == min32
+    assert trap_of(mut inst, "trunc_f64_s", [pd(2147483648.0)]) == .Some(.InvalidConversion)
+    assert trap_of(mut inst, "trunc_f64_s", [pd(std.f64.NAN)]) == .Some(.InvalidConversion)
+    assert call1_f64(mut inst, "trunc_f64_u", 4294967295.5) == 0xffff_ffffu64
+    assert call1_f64(mut inst, "trunc_f64_u", -0.5) == 0u64
+    assert trap_of(mut inst, "trunc_f64_u", [pd(-1.0)]) == .Some(.InvalidConversion)
+    assert trap_of(mut inst, "trunc_f64_u", [pd(4294967296.0)]) == .Some(.InvalidConversion)
+    assert call1_f64(mut inst, "trunc_l_f64_s", -9007199254740992.0) == (-9007199254740992i64).to_u64()
+    assert call1_f64(mut inst, "trunc_l_f64_s", -9223372036854775808.0) == min64.to_u64()
+    assert trap_of(mut inst, "trunc_l_f64_s", [pd(9223372036854775808.0)]) == .Some(.InvalidConversion)
+    assert trap_of(mut inst, "trunc_l_f64_s", [pd(std.f64.NAN)]) == .Some(.InvalidConversion)
+    assert call1_f64(mut inst, "trunc_l_f64_u", 9223372036854775808.0) == min64u
+    assert call1_f64(mut inst, "trunc_l_f64_u", 10000000000000000000.0) == 10000000000000000000u64
+    assert call1_f64(mut inst, "trunc_l_f64_u", -0.9) == 0u64
+    assert trap_of(mut inst, "trunc_l_f64_u", [pd(18446744073709551616.0)]) == .Some(.InvalidConversion)
+    assert trap_of(mut inst, "trunc_l_f64_u", [pd(-1.0)]) == .Some(.InvalidConversion)
+    assert call1_f32(mut inst, "trunc_l_f32_s", -2.5) == (-2i64).to_u64()
+    assert call1_f32(mut inst, "trunc_l_f32_s", -9223372036854775808.0) == min64.to_u64()
+    assert trap_of(mut inst, "trunc_l_f32_s", [pf(9223372036854775808.0)]) == .Some(.InvalidConversion)
+    assert call1_f32(mut inst, "trunc_l_f32_u", 2147483648.0) == 2147483648u64
+    assert call1_f32(mut inst, "trunc_l_f32_u", -0.5) == 0u64
+    assert trap_of(mut inst, "trunc_l_f32_u", [pf(18446744073709551616.0)]) == .Some(.InvalidConversion)
+    // int -> float conversions
+    assert ok_call(mut inst, "conv_f32_i32_s", [pi(-3)]) == pf(-3.0)
+    assert ok_call(mut inst, "conv_f32_i32_s", [pi(16777217)]) == pf(16777216.0)
+    assert ok_call(mut inst, "conv_f32_i32_u", [pi(-1)]) == pf(4294967296.0)
+    assert ok_call(mut inst, "conv_f32_i64_s", [(-16777216i64).to_u64()]) == pf(-16777216.0)
+    assert ok_call(mut inst, "conv_f32_i64_u", [min64u]) == pf(9223372036854775808.0)
+    assert ok_call(mut inst, "conv_f64_i32_s", [pi(-7)]) == pd(-7.0)
+    assert ok_call(mut inst, "conv_f64_i32_u", [pi(-1)]) == pd(4294967295.0)
+    assert ok_call(mut inst, "conv_f64_i64_s", [(-1234567890123i64).to_u64()]) == pd(-1234567890123.0)
+    assert ok_call(mut inst, "conv_f64_i64_u", [0xffff_ffff_ffff_ffffu64]) == pd(18446744073709551616.0)
+    // demote / promote
+    assert call1_f64(mut inst, "conv_f32_f64", 0.1) == pf(0.1)
+    assert call1_f64(mut inst, "conv_f32_f64", 0.5) == pf(0.5)
+    assert call1_f64(mut inst, "conv_f32_f64", 1e300) == pf(std.f32.INFINITY)
+    assert call1_f32(mut inst, "conv_f64_f32", 0.5) == pd(0.5)
+    assert call1_f32(mut inst, "conv_f64_f32", 0.1) == pd(u_f32(pf(0.1)).to_f64())
+    // reinterpretations
+    assert call1_f32(mut inst, "reint_i32", 1.0) == 0x3f80_0000u64
+    assert ok_call(mut inst, "reint_f32", [pi(0x3f800000)]) == pf(1.0)
+    assert call1_f64(mut inst, "reint_i64", 1.0) == 0x3ff0_0000_0000_0000u64
+    assert call1_f64(mut inst, "reint_i64", -2.5) == pd(-2.5)
+    assert ok_call(mut inst, "reint_f64", [pd(-2.5)]) == pd(-2.5)
+    // sign extension operators
+    assert call1_i32(mut inst, "sext8", 0x80) == -128
+    assert call1_i32(mut inst, "sext8", 0x7f) == 127
+    assert call1_i32(mut inst, "sext8", 0x180) == -128
+    assert call1_i32(mut inst, "sext16", 0x8000) == -32768
+    assert call1_i32(mut inst, "sext16", 0x12348000) == -32768
+    assert call1_i32(mut inst, "sext16", 0x7fff) == 32767
+    assert call1_i64(mut inst, "lsext8", 0x80) == -128
+    assert call1_i64(mut inst, "lsext16", 0x8000) == -32768
+    assert call1_i64(mut inst, "lsext32", 0x80000000) == -2147483648
+    assert call1_i64(mut inst, "lsext32", 0x7fffffff) == 2147483647
+    // saturating truncations
+    assert u_i32(call1_f32(mut inst, "sat_f32_s", std.f32.NAN)) == 0
+    assert ok_call(mut inst, "sat_f32_s", [pf(1e10)]) == 0x7fff_ffffu64
+    assert ok_call(mut inst, "sat_f32_s", [pf(-1e10)]) == 0x8000_0000u64
+    assert u_i32(call1_f32(mut inst, "sat_f32_s", -3.9)) == -3
+    assert call1_f32(mut inst, "sat_f32_u", -1.0) == 0u64
+    assert call1_f32(mut inst, "sat_f32_u", 1e10) == 0xffff_ffffu64
+    assert call1_f64(mut inst, "sat_f64_s", 1e20) == 0x7fff_ffffu64
+    assert call1_f64(mut inst, "sat_f64_s", -1e20) == 0x8000_0000u64
+    assert call1_f64(mut inst, "sat_f64_u", -5.0) == 0u64
+    assert call1_f64(mut inst, "sat_f64_u", 1e20) == 0xffff_ffffu64
+    assert call1_f64(mut inst, "sat_f64_u", 42.9) == 42u64
+    assert call1_f64(mut inst, "sat_l_f64_s", -1e30) == min64.to_u64()
+    assert call1_f64(mut inst, "sat_l_f64_s", 1e30) == max64.to_u64()
+    assert call1_f64(mut inst, "sat_l_f64_s", std.f64.NAN) == 0u64
+    assert call1_f64(mut inst, "sat_l_f64_u", -1.0) == 0u64
+    assert call1_f64(mut inst, "sat_l_f64_u", 1e30) == 0xffff_ffff_ffff_ffffu64
+    assert call1_f32(mut inst, "sat_l_f32_s", std.f32.NAN) == 0u64
+    assert call1_f32(mut inst, "sat_l_f32_u", 1e30) == 0xffff_ffff_ffff_ffffu64
+    assert call1_f32(mut inst, "sat_l_f32_u", -1.0) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Control flow
+// ---------------------------------------------------------------------------
+
+test "structured control flow, loops, branches and multi-value" {
+    let inst = boot(M_CONTROL)?
+    let min32: i32 = 0x8000_0000u32.to_i32()
+    // block/loop/br_if factorial
+    assert call1_i32(mut inst, "fact", 0) == 1
+    assert call1_i32(mut inst, "fact", 1) == 1
+    assert call1_i32(mut inst, "fact", 5) == 120
+    assert call1_i32(mut inst, "fact", 10) == 3628800
+    // loop accumulator
+    assert call1_i32(mut inst, "sum_to", 0) == 0
+    assert call1_i32(mut inst, "sum_to", 10) == 55
+    assert call1_i32(mut inst, "sum_to", 100) == 5050
+    // if/else with result
+    assert call1_i32(mut inst, "abs_if", -7) == 7
+    assert call1_i32(mut inst, "abs_if", 9) == 9
+    assert call1_i32(mut inst, "abs_if", 0) == 0
+    assert call1_i32(mut inst, "abs_if", min32) == min32
+    // br_table
+    assert call1_i32(mut inst, "pick", 0) == 10
+    assert call1_i32(mut inst, "pick", 1) == 20
+    assert call1_i32(mut inst, "pick", 2) == 30
+    assert call1_i32(mut inst, "pick", 99) == 30
+    assert call1_i32(mut inst, "pick", -1) == 30
+    // nested loop with remainder
+    assert call2_i32(mut inst, "gcd", 48, 18) == 6
+    assert call2_i32(mut inst, "gcd", 1071, 462) == 21
+    assert call2_i32(mut inst, "gcd", 17, 5) == 1
+    assert call2_i32(mut inst, "gcd", 0, 5) == 5
+    // early return
+    assert call1_i32(mut inst, "early", 11) == 100
+    assert call1_i32(mut inst, "early", 10) == 20
+    assert call1_i32(mut inst, "early", 4) == 8
+    assert call1_i32(mut inst, "early", -3) == -6
+    // multi-value block with two params and two results: multi_sum(a, b) == 2a
+    assert call2_i32(mut inst, "multi_sum", 10, 3) == 20
+    assert call2_i32(mut inst, "multi_sum", 4, 9) == 8
+    // multi-result function returns its first result through the API
+    assert ok_call(mut inst, "pair", []) == 7u64
+    // select
+    assert call3_i32(mut inst, "select_demo", 11, 22, 1) == 11
+    assert call3_i32(mut inst, "select_demo", 11, 22, 0) == 22
+    assert call3_i32(mut inst, "select_demo", 11, 22, -5) == 11
+    // drop / local.set / local.tee
+    assert call1_i32(mut inst, "locals_demo", 123) == 100
+}
+
+// ---------------------------------------------------------------------------
+// Linear memory
+// ---------------------------------------------------------------------------
+
+test "memory loads, stores, data segments and bulk memory" {
+    let inst = boot(M_MEMORY)?
+    assert inst.has_memory()
+    assert inst.memory_len() == 65536u64
+    // data segment at 16: "Hello, WASM!\n"
+    assert ok_call(mut inst, "load8u", [pi(16)]) == 72u64
+    assert ok_call(mut inst, "load8u", [pi(28)]) == 10u64
+    assert ok_call(mut inst, "load32", [pi(16)]) == 0x6c6c_6548u64
+    assert ok_call(mut inst, "load16u", [pi(16)]) == 0x6548u64
+    assert ok_call(mut inst, "load16u", [pi(20)]) == 0x2c6fu64
+    // signed / unsigned loads from the byte pattern at 64
+    assert ok_call(mut inst, "load8u", [pi(64)]) == 128u64
+    assert u_i32(ok_call(mut inst, "load8s", [pi(64)])) == -128
+    assert ok_call(mut inst, "load8u", [pi(65)]) == 127u64
+    assert u_i32(ok_call(mut inst, "load8s", [pi(65)])) == 127
+    assert ok_call(mut inst, "load16u", [pi(66)]) == 0xfffeu64
+    assert u_i32(ok_call(mut inst, "load16s", [pi(66)])) == -2
+    assert ok_call(mut inst, "load16u", [pi(64)]) == 0x7f80u64
+    assert u_i32(ok_call(mut inst, "load16s", [pi(64)])) == 32640
+    assert ok_call(mut inst, "load32", [pi(64)]) == 0xfffe_7f80u64
+    assert ok_call(mut inst, "load32", [pi(68)]) == 0x1234_5678u64
+    assert ok_call(mut inst, "load64", [pi(72)]) == 0xffff_ffff_ffff_ffffu64
+    assert ok_call(mut inst, "load32_from64_s", [pi(64)]) == 0xffff_ffff_fffe_7f80u64
+    assert ok_call(mut inst, "load32_from64_u", [pi(64)]) == 0x0000_0000_fffe_7f80u64
+    assert ok_call(mut inst, "load32_from64_s", [pi(68)]) == 0x1234_5678u64
+    assert ok_call(mut inst, "lload8s", [pi(64)]) == 0xffff_ffff_ffff_ff80u64
+    assert ok_call(mut inst, "lload16s", [pi(66)]) == 0xffff_ffff_ffff_fffeu64
+    // stores are little-endian
+    ok_call(mut inst, "store32", [pi(100), pi(0x11223344)])
+    assert ok_call(mut inst, "load32", [pi(100)]) == 0x1122_3344u64
+    let b = inst.memory_read(100, 4)
+    assert b.len() == 4u64
+    assert b[0] == 0x44 && b[1] == 0x33 && b[2] == 0x22 && b[3] == 0x11
+    ok_call(mut inst, "store8", [pi(200), pi(0x1ff)])
+    assert ok_call(mut inst, "load8u", [pi(200)]) == 0xffu64
+    assert ok_call(mut inst, "load32", [pi(200)]) == 0x0000_00ffu64
+    ok_call(mut inst, "store16", [pi(202), pi(0xbeef)])
+    assert ok_call(mut inst, "load16u", [pi(202)]) == 0xbeefu64
+    ok_call(mut inst, "store64", [pi(208), 0x0102030405060708u64])
+    assert ok_call(mut inst, "load64", [pi(208)]) == 0x0102_0304_0506_0708u64
+    assert ok_call(mut inst, "load8u", [pi(208)]) == 8u64
+    assert ok_call(mut inst, "load8u", [pi(215)]) == 1u64
+    // floating-point loads and stores
+    ok_call(mut inst, "f32store", [pi(220), pf(1.5)])
+    assert ok_call(mut inst, "f32load", [pi(220)]) == pf(1.5)
+    let fb = inst.memory_read(220, 4)
+    assert fb[0] == 0x00 && fb[1] == 0x00 && fb[2] == 0xc0 && fb[3] == 0x3f
+    ok_call(mut inst, "f64store", [pi(224), pd(-2.25)])
+    assert ok_call(mut inst, "f64load", [pi(224)]) == pd(-2.25)
+    // load offset immediate
+    ok_call(mut inst, "store32", [pi(304), pi(777)])
+    assert call1_i32(mut inst, "offset_load", 300) == 777
+    assert call1_i32(mut inst, "offset_load", 0) == 0
+    // host memory_write / memory_read
+    assert inst.memory_write(400, [0x78, 0x56, 0x34, 0x12])
+    assert ok_call(mut inst, "load32", [pi(400)]) == 0x1234_5678u64
+    assert inst.memory_write(65536, [1]) == false
+    assert inst.memory_write(65535, [1, 2]) == false
+    assert inst.memory_read(60000, 20000).len() == 5536u64
+    assert inst.memory_read(65536, 4).len() == 0u64
+    // boundary: last aligned 4-byte load fits, the byte at 65535 is still accessible
+    assert ok_call(mut inst, "edge_load", []) == 0u64
+    assert inst.memory_write(65535, [9])
+    assert ok_call(mut inst, "edge_load", []) == 0x0900_0000u64
+    let tail = inst.memory_read(65535, 10)
+    assert tail.len() == 1u64 && tail[0] == 9
+    // bulk memory: fill and overlapping copy in both directions
+    ok_call(mut inst, "mfill", [pi(500), pi(0x41), pi(8)])
+    assert ok_call(mut inst, "load32", [pi(500)]) == 0x4141_4141u64
+    ok_call(mut inst, "mcopy", [pi(520), pi(500), pi(8)])
+    assert ok_call(mut inst, "load32", [pi(520)]) == 0x4141_4141u64
+    ok_call(mut inst, "store64", [pi(600), 0x0807060504030201u64])
+    ok_call(mut inst, "mcopy", [pi(602), pi(600), pi(6)])
+    assert ok_call(mut inst, "load64", [pi(600)]) == 0x0605_0403_0201_0201u64
+    ok_call(mut inst, "store64", [pi(620), 0x0807060504030201u64])
+    ok_call(mut inst, "mcopy", [pi(620), pi(622), pi(6)])
+    assert ok_call(mut inst, "load64", [pi(620)]) == 0x0807_0807_0605_0403u64
+    // bulk memory traps
+    assert trap_of(mut inst, "mfill", [pi(65530), pi(0), pi(10)]) == .Some(.OutOfBounds)
+    assert trap_of(mut inst, "mcopy", [pi(0), pi(65530), pi(10)]) == .Some(.OutOfBounds)
+}
+
+test "memory.grow respects limits and zero-fills new pages" {
+    let inst = boot(M_MEMORY)?
+    assert ok_call(mut inst, "size", []) == 1u64
+    assert ok_call(mut inst, "grow", [pi(1)]) == 1u64
+    assert ok_call(mut inst, "size", []) == 2u64
+    assert inst.memory_len() == 131072u64
+    assert ok_call(mut inst, "load32", [pi(70000)]) == 0u64
+    assert inst.memory_write(70000, [1, 2, 3, 4])
+    assert ok_call(mut inst, "load32", [pi(70000)]) == 0x0403_0201u64
+    // maximum is 2 pages: a further grow fails with -1 and leaves memory size alone
+    assert u_i32(ok_call(mut inst, "grow", [pi(1)])) == -1
+    assert ok_call(mut inst, "size", []) == 2u64
+    assert inst.memory_len() == 131072u64
+    // growing by zero returns the current size
+    assert ok_call(mut inst, "grow", [pi(0)]) == 2u64
+    // a large delta cannot overflow the limit check
+    assert u_i32(ok_call(mut inst, "grow", [pi(-1)])) == -1
+}
+
+// ---------------------------------------------------------------------------
+// Globals and host imports
+// ---------------------------------------------------------------------------
+
+test "globals hold initial values and mutate through global.set" {
+    let inst = boot(M_GLOBAL)?
+    assert call0_i32(mut inst, "get0") == 42
+    assert call0_i64(mut inst, "get1") == -5
+    assert call0_i64(mut inst, "inc1") == -4
+    assert call0_i64(mut inst, "inc1") == -3
+    assert call0_i64(mut inst, "get1") == -3
+    ok_call(mut inst, "set1", [(-100i64).to_u64()])
+    assert call0_i64(mut inst, "get1") == -100
+    assert ok_call(mut inst, "get2", []) == pd(2.5)
+    assert call0_i32(mut inst, "get0") == 42
+}
+
+test "host log and notify imports capture output" {
+    let inst = boot(M_IMPORT)?
+    assert inst.logs() == "" && inst.notifications() == ""
+    ok_call(mut inst, "both", [])
+    assert inst.logs() == "hello wörld"
+    assert inst.notifications() == "hello "
+    inst.clear_logs()
+    assert inst.logs() == ""
+    assert inst.notifications() == "hello "
+    ok_call(mut inst, "say", [pi(0), pi(6)])
+    ok_call(mut inst, "say", [pi(0), pi(6)])
+    assert inst.logs() == "hello hello "
+    ok_call(mut inst, "notify", [pi(8), pi(6)])
+    assert inst.notifications() == "hello wörld"
+    // invalid UTF-8 is decoded lossily
+    ok_call(mut inst, "bad_log", [])
+    let exp = "hello hello A"
+    exp.push(std.text.from_utf8_lossy([0xff]))
+    exp.push("B")
+    assert inst.logs() == exp
+    // reads past memory are clamped instead of trapping
+    let before = inst.logs().len()
+    ok_call(mut inst, "say", [pi(70000), pi(10)])
+    assert inst.logs().len() == before
+    ok_call(mut inst, "say", [pi(65534), pi(100)])
+    assert inst.logs().len() == before + 2u64
+    inst.clear_notifications()
+    assert inst.notifications() == ""
+}
+
+test "bad imports are rejected at instantiation" {
+    assert inst_err_kind(IMP_WRONG_NAME) == .Some(.ImportNotAllowed)
+    assert inst_err_kind(IMP_WRONG_MODULE) == .Some(.ImportNotAllowed)
+    assert inst_err_kind(IMP_MEMORY) == .Some(.ImportNotAllowed)
+    assert inst_err_kind(IMP_GLOBAL) == .Some(.ImportNotAllowed)
+    assert inst_err_kind(IMP_TABLE) == .Some(.ImportNotAllowed)
+    assert inst_err_kind(IMP_WRONG_SIG) == .Some(.ImportType)
+    assert load_err_kind(IMP_WRONG_SIG) is .None
+}
+
+test "instantiation applies data and start, and fails on bad segments" {
+    let inst = boot(M_START)?
+    assert call0_i32(mut inst, "get") == 123
+    assert inst.fuel_left() > 0u64
+    assert inst_err_kind(M_START_TRAP) == .Some(.StartTrap)
+    assert inst_err_kind(M_DATA_OOB) == .Some(.DataOutOfBounds)
+    assert inst_err_kind(M_ELEM_OOB) == .Some(.TableOutOfBounds)
+    let p = boot(M_DATA_PASSIVE)?
+    assert ok_call(mut p, "load32", [pi(4)]) == 0x0000_6b6fu64
+    assert ok_call(mut p, "load32", [pi(0)]) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Calls, recursion and traps
+// ---------------------------------------------------------------------------
+
+priv fn call3_i32(mut inst: wasm.Instance, name: str, a: i32, b: i32, c: i32) -> i32 {
+    u_i32(ok_call(mut inst, name, [pi(a), pi(b), pi(c)]))
+}
+
+test "recursion, mutual recursion and call depth limit" {
+    let inst = boot(M_REC)?
+    assert call1_i32(mut inst, "fib", 0) == 0
+    assert call1_i32(mut inst, "fib", 1) == 1
+    assert call1_i32(mut inst, "fib", 2) == 1
+    assert call1_i32(mut inst, "fib", 10) == 55
+    assert call1_i32(mut inst, "fib", 15) == 610
+    assert call1_i32(mut inst, "rec", 0) == 0
+    assert call1_i32(mut inst, "rec", 10) == 10
+    assert call1_i32(mut inst, "rec", 200) == 200
+    assert call1_i32(mut inst, "even", 0) == 1
+    assert call1_i32(mut inst, "even", 10) == 1
+    assert call1_i32(mut inst, "even", 7) == 0
+    assert call1_i32(mut inst, "odd", 0) == 0
+    assert call1_i32(mut inst, "odd", 7) == 1
+    assert call1_i32(mut inst, "odd", 10) == 0
+    // deeper than the 256-activation limit traps CallStack with fuel left over
+    assert trap_of(mut inst, "rec", [pi(300)]) == .Some(.CallStack)
+    assert inst.fuel_left() > 0u64
+    // the instance still works after the trap
+    assert call1_i32(mut inst, "rec", 5) == 5
+    // argument and export mismatches
+    assert trap_of(mut inst, "nope", []) == .Some(.Undefined)
+    assert trap_of(mut inst, "fib", []) == .Some(.TypeMismatch)
+    assert trap_of(mut inst, "fib", [pi(1), pi(2)]) == .Some(.TypeMismatch)
+}
+
+test "traps: unreachable, bounds, no memory, underflow, unsupported" {
+    let inst = boot(M_TRAPS)?
+    assert trap_of(mut inst, "boom", []) == .Some(.Unreachable)
+    assert trap_of(mut inst, "oob", []) == .Some(.OutOfBounds)
+    assert trap_of(mut inst, "oob_off", []) == .Some(.OutOfBounds)
+    assert trap_of(mut inst, "neg", []) == .Some(.OutOfBounds)
+    assert ok_call(mut inst, "inside", []) == 0u64
+    // traps do not poison the instance
+    assert trap_of(mut inst, "boom", []) == .Some(.Unreachable)
+    assert ok_call(mut inst, "inside", []) == 0u64
+    let nomem = boot(M_NOMEM)?
+    assert trap_of(mut nomem, "size", []) == .Some(.NoMemory)
+    assert trap_of(mut nomem, "grow", [pi(1)]) == .Some(.NoMemory)
+    assert trap_of(mut nomem, "load", []) == .Some(.NoMemory)
+    let under = boot(M_UNDERFLOW)?
+    assert trap_of(mut under, "underflow", []) == .Some(.StackUnderflow)
+    let unsup = boot(M_UNSUPPORTED)?
+    assert trap_of(mut unsup, "bad", []) == .Some(.Unsupported)
+}
+
+test "fuel exhaustion traps and resets on the next call" {
+    let inst = boot(M_FUEL)?
+    assert ok_call(mut inst, "cheap", []) == 3u64
+    let left = inst.fuel_left()
+    assert left > 0u64 && left < wasm.FUEL_PER_CALL
+    assert trap_of(mut inst, "spin", []) == .Some(.Fuel)
+    assert inst.fuel_left() == 0u64
+    assert ok_call(mut inst, "cheap", []) == 3u64
+    assert inst.fuel_left() > 0u64
+    assert trap_of(mut inst, "spin", [pi(0)]) == .Some(.TypeMismatch)
+}
+
+test "call_indirect dispatches through the table and checks signatures" {
+    let inst = boot(M_TABLE)?
+    assert call0_i32(mut inst, "one") == 111
+    assert call0_i32(mut inst, "two") == 222
+    assert call1_i32(mut inst, "dispatch", 0) == 111
+    assert call1_i32(mut inst, "dispatch", 1) == 222
+    assert trap_of(mut inst, "dispatch", [pi(2)]) == .Some(.BadIndirectCall)
+    assert trap_of(mut inst, "dispatch", [pi(5)]) == .Some(.BadIndirectCall)
+    assert trap_of(mut inst, "dispatch", [pi(-1)]) == .Some(.BadIndirectCall)
+    assert trap_of(mut inst, "dispatch_wrong", [pi(0)]) == .Some(.TypeMismatch)
+    // instance remains usable after the traps
+    assert call1_i32(mut inst, "dispatch", 1) == 222
+}
+
+// ---------------------------------------------------------------------------
+// Embedded demo plugin
+// ---------------------------------------------------------------------------
+
+test "demo plugin uppercases note text through linear memory" {
+    let inst = boot(DEMO_WASM)?
+    assert inst.has_memory()
+    assert inst.memory_len() == 262144u64
+    let input = "Hello, WASM! héllo\nligne 2"
+    let in_bytes = std.bytes.of_str(input)
+    assert in_bytes.len() == 27u64
+    assert inst.memory_write(wasm.INPUT_OFFSET, in_bytes.view_of())
+    let packed = ok_call(mut inst, "transform", [pi(65536), pi(in_bytes.len().to_i32())])
+    let out_ptr = wasm.unpack_hi_u32(packed)
+    let out_len = wasm.unpack_lo_u32(packed)
+    assert out_ptr == 131072u32
+    assert out_len.to_u64() == in_bytes.len()
+    let out_bytes = inst.memory_read(out_ptr.to_u64(), out_len.to_u64())
+    assert out_bytes.len() == 27u64
+    let out_text = std.text.from_utf8_lossy(out_bytes.view_of())
+    assert out_text == "HELLO, WASM! HéLLO\nLIGNE 2"
+    // the original input bytes in linear memory are untouched
+    let kept = inst.memory_read(65536, 5)
+    assert kept[0] == 'H' && kept[1] == 'e'
+    // empty input returns the fixed buffer with length zero
+    let empty = ok_call(mut inst, "transform", [pi(65536), pi(0)])
+    assert wasm.unpack_hi_u32(empty) == 131072u32
+    assert wasm.unpack_lo_u32(empty) == 0u32
+    // punctuation and digits pass through, lowercase letters flip
+    let raw2: [u8; 11] = [0x61, 0x62, 0x63, 0x58, 0x59, 0x5a, 0x31, 0x32, 0x21, 0x3f, 0x20]
+    assert inst.memory_write(65536, raw2)
+    let packed2 = ok_call(mut inst, "transform", [pi(65536), pi(11)])
+    let out2 = inst.memory_read(131072, 11)
+    let out2_text = std.text.from_utf8_lossy(out2.view_of())
+    assert out2_text == "ABCXYZ12!? "
+    assert wasm.unpack_lo_u32(packed2) == 11u32
+    // the packed helper round-trips
+    assert wasm.pack_u32_pair(out_ptr, out_len) == packed
+    // exports of wrong kind or name
+    assert trap_of(mut inst, "memory", []) == .Some(.TypeMismatch)
+    assert trap_of(mut inst, "missing", []) == .Some(.Undefined)
+}
